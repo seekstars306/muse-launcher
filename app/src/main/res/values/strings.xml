@@ -71,6 +71,10 @@
     <string name="toast_update_no_apk">No APK attached to this release; opened the download page</string>
     <string name="toast_update_install_permission">Please enable \"Install unknown apps\" and return to continue installation</string>
     <string name="toast_update_install_failed">Unable to launch system installer</string>
+    <string name="toast_update_sha256_missing">This release has no checksum file; installation refused for safety</string>
+    <string name="toast_update_sha256_mismatch">Downloaded package failed checksum verification; installation refused</string>
+    <string name="toast_update_sha256_failed">Could not verify the package checksum; installation refused</string>
+    <string name="toast_proxy_decrypt_failed">A saved proxy password could not be decrypted (key lost); that proxy was cleared, please re-enter it</string>
     <string name="toast_no_filechooser">Unable to open file picker</string>
     <string name="toast_webview_recovered">Page encountered an error; account session recovered automatically</string>
     <string name="toast_store_recovered">Account data had an issue and was restored from backup</string>
@@ -132,11 +136,13 @@
     <string name="config_proxy_detect">Detect</string>
     <string name="config_proxy_detecting">Detecting local Clash ports…</string>
     <string name="config_proxy_saved">Saved to account</string>
-    <string name="config_proxy_detect_found">Detected local Clash port %d and filled in (save to apply)</string>
-    <string name="config_proxy_detect_none">No default Clash ports detected (7890/7891/7892). Clash may not be running or uses a custom port</string>
+    <string name="config_proxy_detect_found">Detected local Clash port %1$d (%2$s) and filled in (save to apply)</string>
+    <string name="config_proxy_detect_none">No Clash ports detected (7890–7899). Clash may not be running or uses a custom port</string>
     <string name="config_proxy_test">Test</string>
     <string name="config_proxy_testing">Testing…</string>
     <string name="config_proxy_ok">Connected</string>
+    <string name="config_proxy_exit_ip_fmt">Exit IP %1$s</string>
+    <string name="config_proxy_exit_ip_unknown">Exit IP unavailable</string>
     <string name="config_proxy_fail">Connection failed: </string>
     <string name="config_proxy_timeout">Connection timed out (10s)</string>
     <string name="config_proxy_empty">Please enter a proxy address first</string>
@@ -190,6 +196,21 @@
     <string name="toast_task_board_off">Task Board disabled and monitoring stopped</string>
     <string name="toast_language_changed">Language updated</string>
     <string name="gs_badge_both">L%d · Tasks</string>
+    <!-- Account backup (export / import) -->
+    <string name="gs_backup_title">Account Backup</string>
+    <string name="gs_backup_sub">Exports names, proxies, order, tags and avatars as a JSON file. Proxy passwords are NOT exported by default; tick the box in the export dialog to include them. Logins are not exported; sign in again after restoring.</string>
+    <string name="gs_backup_export">Export</string>
+    <string name="gs_backup_import">Import</string>
+    <string name="backup_warn_title">Export account backup?</string>
+    <string name="backup_warn_msg">By default the file contains proxy addresses without passwords. If you tick the box below, proxy usernames and passwords are included — keep such a file private and never share or upload it.</string>
+    <string name="backup_include_creds">Include proxy usernames and passwords</string>
+    <string name="backup_import_title">Import account backup?</string>
+    <string name="backup_import_msg">Import %1$d accounts: %2$d already exist and will be updated, %3$d are new and will be added.</string>
+    <string name="toast_backup_export_ok">Backup exported</string>
+    <string name="toast_backup_export_failed">Export failed. Check storage space and try again</string>
+    <string name="toast_backup_import_ok">Imported %d accounts</string>
+    <string name="toast_backup_import_corrupt">Import failed: file is not a valid account backup</string>
+    <string name="toast_backup_import_failed">Import failed. Check the file and try again</string>
     <string name="gs_badge_approve">Auto L%d</string>
     <string name="gs_badge_task">Tasks</string>
     <!-- Task Board -->
@@ -219,4 +240,9 @@
     <string name="task_default_summary_waiting">Waiting for review confirmation</string>
     <string name="task_default_summary_done">Response completed</string>
     <string name="task_default_summary_evicted">Page hibernated; tap to view latest status</string>
+    <string name="reorder_title">Reorder \"%s\"</string>
+    <string name="reorder_move_up">Move up</string>
+    <string name="reorder_move_down">Move down</string>
+    <string name="reorder_move_top">Move to top</string>
+    <string name="reorder_move_bottom">Move to bottom</string>
 </resources>

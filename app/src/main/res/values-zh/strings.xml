@@ -71,6 +71,10 @@
     <string name="toast_update_no_apk">该版本未附带安装包，已为你打开下载页面</string>
     <string name="toast_update_install_permission">请开启“允许安装未知应用”，返回后将自动继续安装</string>
     <string name="toast_update_install_failed">无法拉起系统安装器</string>
+    <string name="toast_update_sha256_missing">该版本没有提供校验文件，为安全起见拒绝安装</string>
+    <string name="toast_update_sha256_mismatch">下载的安装包校验失败，拒绝安装</string>
+    <string name="toast_update_sha256_failed">无法验证安装包校验值，拒绝安装</string>
+    <string name="toast_proxy_decrypt_failed">保存的代理密码解密失败（密钥丢失），该账号代理已清空，请重新填写</string>
     <string name="toast_no_filechooser">无法打开文件选择器</string>
     <string name="toast_webview_recovered">页面出现异常，已自动恢复当前账号环境</string>
     <string name="toast_store_recovered">账号数据出现异常，已自动从备份恢复</string>
@@ -132,11 +136,13 @@
     <string name="config_proxy_detect">探测</string>
     <string name="config_proxy_detecting">正在探测本机 Clash 端口…</string>
     <string name="config_proxy_saved">已保存到账号</string>
-    <string name="config_proxy_detect_found">已检测到本机 Clash 端口 %d，已自动填入（保存后生效）</string>
-    <string name="config_proxy_detect_none">未检测到 Clash 默认端口（7890/7891/7892），Clash 未启动或使用了非默认端口</string>
+    <string name="config_proxy_detect_found">已检测到本机 Clash 端口 %1$d（%2$s），已自动填入（保存后生效）</string>
+    <string name="config_proxy_detect_none">未检测到 Clash 端口（7890–7899），Clash 未启动或使用了非默认端口</string>
     <string name="config_proxy_test">测活</string>
     <string name="config_proxy_testing">测活中…</string>
     <string name="config_proxy_ok">连接成功</string>
+    <string name="config_proxy_exit_ip_fmt">出口 IP %1$s</string>
+    <string name="config_proxy_exit_ip_unknown">出口 IP 未能获取</string>
     <string name="config_proxy_fail">连接失败：</string>
     <string name="config_proxy_timeout">连接超时（10 秒）</string>
     <string name="config_proxy_empty">请先填写代理地址</string>
@@ -192,6 +198,21 @@
     <string name="gs_badge_both">审批 L%d · 任务</string>
     <string name="gs_badge_approve">审批 L%d</string>
     <string name="gs_badge_task">任务板</string>
+    <!-- 账号备份（导出 / 导入） -->
+    <string name="gs_backup_title">账号备份</string>
+    <string name="gs_backup_sub">把名称、代理、顺序、标签和头像导出为 JSON 文件。默认不导出代理密码，导出弹窗里勾选才会包含；登录态不导出，恢复后需重新登录。</string>
+    <string name="gs_backup_export">导出</string>
+    <string name="gs_backup_import">导入</string>
+    <string name="backup_warn_title">导出账号备份？</string>
+    <string name="backup_warn_msg">默认导出的备份只含代理地址，不含用户名和密码。如果勾选下方选项，凭据会被包含进来——这种文件请妥善保管，不要分享或上传到别处。</string>
+    <string name="backup_include_creds">包含代理用户名和密码</string>
+    <string name="backup_import_title">导入账号备份？</string>
+    <string name="backup_import_msg">导入 %1$d 个账号：%2$d 个已存在，将覆盖更新；%3$d 个新增。</string>
+    <string name="toast_backup_export_ok">备份已导出</string>
+    <string name="toast_backup_export_failed">导出失败，请检查存储空间后重试</string>
+    <string name="toast_backup_import_ok">已导入 %d 个账号</string>
+    <string name="toast_backup_import_corrupt">导入失败：文件不是有效的账号备份</string>
+    <string name="toast_backup_import_failed">导入失败，请检查文件后重试</string>
     <!-- 主任务面板 -->
     <string name="tab_accounts">账号</string>
     <string name="tab_tasks">任务</string>
@@ -219,4 +240,9 @@
     <string name="task_default_summary_waiting">等待审核确认</string>
     <string name="task_default_summary_done">回复已完成</string>
     <string name="task_default_summary_evicted">页面已休眠回收，点击查看最新状态</string>
+    <string name="reorder_title">调整「%s」的位置</string>
+    <string name="reorder_move_up">上移</string>
+    <string name="reorder_move_down">下移</string>
+    <string name="reorder_move_top">移到最前面</string>
+    <string name="reorder_move_bottom">移到最后面</string>
 </resources>

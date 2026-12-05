@@ -1,5 +1,7 @@
 # Muse Launcher · Muse 多账号启动器
 
+> **Fork 说明（does00/muse-launcher）**：本仓库是上游 [seekstars306/muse-launcher](https://github.com/seekstars306/muse-launcher) 的 fork，基于 v1.5.1，新增：① 抽屉账号长按拖动排序（或菜单上移/下移）；② Clash 端口探测改为 7890–7899 逐口判定协议（HTTP 先行，失败再试 SOCKS5），代理测活显示出口 IP / 国家 / 协议；③ 备份导出/导入（默认不含代理凭据，显式勾选才含；凭据以 Android Keystore AES/GCM 加密存储，首次启动自动迁移旧明文）；④ 应用内更新改为检查本 fork 的 Releases，安装前校验 Release 附带的 `.sha256`（无校验文件或对不上都拒绝安装）；⑤ GitHub Actions 自动构建，tag 发版缺失 keystore Secret 时直接失败（不回落 debug 签名）。上游不会自动同步，有新功能时手动同步。详见 [TESTING.md](TESTING.md)。
+
 <p align="center">
   <a href="#简体中文">简体中文</a> · <a href="#english">English</a>
 </p>
@@ -9,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases"><img src="https://img.shields.io/badge/Release-v1.5.1-blue" alt="Release v1.5.1"></a>
+  <a href="../../releases"><img src="https://img.shields.io/badge/Release-v1.5.2-blue" alt="Release v1.5.2"></a>
   <img src="https://img.shields.io/badge/Android-10%2B-green" alt="Android 10+">
   <img src="https://img.shields.io/badge/System%20WebView-115%2B-orange" alt="System WebView 115+">
   <img src="https://img.shields.io/badge/Language-%E4%B8%AD%E6%96%87%20%7C%20English-purple" alt="Bilingual">
@@ -37,10 +39,12 @@ Muse Launcher 用 AndroidX WebView 的 **Multi-Profile** 能力，给每个账�
 | 功能 | 说明 |
 |---|---|
 | 🔐 多账号完全隔离 | 每账号独立 WebView Profile，Cookie / 存储 / 登录态互不相通 |
+| ↕️ 账号拖动排序（fork） | 抽屉里长按账号行拖动排序；拖不动时用长按菜单（上移 / 下移 / 移到最前 / 最后），顺序持久保存 |
 | 🌍 多语言支持（v1.5.1） | 全局设置支持切换 **跟随系统 / 简体中文 / English**，原生界面与 WebView 语言同步生效 |
-| 🌐 每账号独立代理 | 支持 `http` / `https` / `socks5`，支持**带账密**的代理，切换账号即时生效 |
-| 📡 代理测活 | 一键测试代理连通性（10 秒超时，显示耗时），**测活通过才允许保存** |
-| 🔌 Clash 端口探测 | 自动探测本机 Clash 默认端口（7890 / 7891 / 7892），一键填入 |
+| 🌐 每账号独立代理 | 支持 `http` / `https` / `socks5`，支持**带账密**的代理，切换账号即时生效；凭据以 Android Keystore AES/GCM 加密存储（fork） |
+| 📡 代理测活 | 一键测试代理连通性（10 秒超时，显示耗时、**出口 IP / 国家 / 协议**），**测活通过才允许保存** |
+| 🔌 Clash 端口探测 | 自动探测本机 Clash 端口 7890–7899，逐口判定 HTTP / SOCKS5 协议并按实测协议填入（fork） |
+| 💾 备份导出 / 导入（fork） | 全局设置里导出/导入账号 JSON（名称 / 代理 / 顺序 / 标签 / 文字头像，不含登录态）；**默认不含代理凭据**，导出弹窗勾选才含；导入按 id 覆盖更新，不重复建号 |
 | 🟢 登录状态识别 | 基于 muse.ai 登录会话 cookie 判断，匿名访问不会误判为已登录 |
 | 🔍 搜索过滤 | 抽屉顶部搜索框，按**名称 + 标签**实时过滤列表和侧栏头像 |
 | 🖼️ 图片头像 | 头像除 1–2 字符 / Emoji（自适应单行不截断）外，支持上传**图片或 SVG**（PNG / JPG / WebP / SVG，自动居中裁方存储） |
@@ -50,7 +54,7 @@ Muse Launcher 用 AndroidX WebView 的 **Multi-Profile** 能力，给每个账�
 | 🎙️ 语音通话权限直通 | 应用获得系统麦克风权限后直接放行 muse.ai 语音通话，不再受浏览器站点权限拦截 |
 | ⛶ 全屏沉浸与视频全屏 | 隐藏侧栏全屏浏览（左缘右滑或返回键唤回），并支持网页视频真全屏播放 |
 | ⬇️ 媒体下载与自定义目录 | 支持 `blob:` / `data:` / `http(s):` 流式分块下载；默认自动归档到相册（`Pictures/Muse`、`Movies/Muse`）或 `Download/Muse`，支持自定义下载目录、实时进度/取消悬浮卡及长按图片保存 |
-| 🔄 应用内一键在线更新 | 直接对接 GitHub Releases（自动复用账号代理），24 小时静默检查或手动检查，支持应用内流式下载与自动拉起安装 |
+| 🔄 应用内一键在线更新 | 检查**本 fork 的 GitHub Releases**（自动复用账号代理），24 小时静默检查或手动检查，支持应用内流式下载；安装前校验 Release 附带的 `.sha256`，无校验文件或哈希对不上时拒绝安装（fork） |
 | ⚙️ 统一全局设置 | 集中管理外观主题、界面语言、自动审批分级、主任务面板、默认下载目录与版本更新，精简抽屉底部功能区布局 |
 | 🤖 4 档自动审批助手 | 默认关闭，支持 L0–L3 分级控制（含切号同步与全后台保活），优先永久允许，兼容动作动词权限卡与历史记录隔离 |
 | 📋 跨账号主任务面板 | 全局设置内可选开启（默认关闭），实时汇总各账号待审核 / 进行中 / 已完成对话，点击直达对应会话并自动移除 |
@@ -67,7 +71,7 @@ Muse Launcher 用 AndroidX WebView 的 **Multi-Profile** 能力，给每个账�
 
 ### 📦 安装
 
-1. 前往 [**Releases**](../../releases) 页面下载最新 `MuseLauncher-v1.5.1.apk`；
+1. 前往 [**Releases**](../../releases) 页面下载最新 `app-release.apk`（附带 `app-release.apk.sha256` 校验文件）；
 2. 直接安装（需允许「安装未知来源应用」）；
 3. 系统要求：
    - Android 10（API 29）及以上；
@@ -94,8 +98,8 @@ http://用户名:密码@1.2.3.4:3129
 socks5://127.0.0.1:1080
 ```
 
-- 点 **探测**：自动探测本机 Clash 默认端口（7890 混合 / 7891 HTTP / 7892 SOCKS）并填入；
-- 点 **测活**：临时应用该代理访问探针地址，返回「连接成功（耗时）/ 失败原因 / 超时」三种结果；
+- 点 **探测**：自动探测本机 Clash 端口 7890–7899，逐口判定 HTTP / SOCKS5 协议并按实测协议填入（纯 SOCKS5 口会填 `socks5://`）；
+- 点 **测活**：临时应用该代理访问探针地址，返回「连接成功（耗时）· 协议 · 出口 IP（国家）/ 失败原因 / 超时」；
 - **留空**表示跟随系统网络（系统开了 VPN/TUN 时即走 TUN）；
 - 保存前会自动测活，**测活不通过的代理不会被保存**。
 

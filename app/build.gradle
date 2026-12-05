@@ -10,8 +10,8 @@ android {
         applicationId "com.seekstars.muselauncher"
         minSdk 29
         targetSdk 34
-        versionCode 8
-        versionName "1.5.1"
+        versionCode 12
+        versionName "1.5.2"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -21,12 +21,43 @@ android {
         buildConfig true
     }
 
+    // debug 签名固定用工作区里的 keystore（~/workspace/muse-launcher-debug.keystore，
+    // 600 权限，标准 Android debug 口令），不再依赖 daemon 的 user.home（uid 0 时是
+    // /root，VM 重置后会丢，导致新编的包签不上已装的旧包，只能卸载重装）。
+    // 注意：文件不存在时（比如 GitHub Actions 的 runner 上）不要强制引用，
+    // 否则构建会直接失败；这时回落到 Gradle 默认的 debug 签名。
+    // GitHub 打 tag 发版时，工作流会把 Secret 里的 keystore 解到
+    // $KEYSTORE_PATH，用下面的 release 签名配置签发版包。工作流在 tag 发版
+    // 且 Secret 缺失时直接失败，禁止回退 debug 签名（本地开发构建仍回落
+    // debug 签名，那只是开发包，不发版）。keystore 文件本身永远不要提交进仓库。
+    signingConfigs {
+        debug {
+            def localKey = file("../../muse-launcher-debug.keystore")
+            if (localKey.exists()) {
+                storeFile localKey
+                storePassword "android"
+                keyAlias "androiddebugkey"
+                keyPassword "android"
+            }
+        }
+        release {
+            def keyPath = System.getenv("KEYSTORE_PATH")
+            if (keyPath != null && !keyPath.isEmpty() && file(keyPath).exists()) {
+                storeFile file(keyPath)
+                storePassword System.getenv("KEYSTORE_PASSWORD")
+                keyAlias System.getenv("KEY_ALIAS") ?: "androiddebugkey"
+                keyPassword System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig signingConfigs.debug
+            // 有发版 keystore 就用它，否则沿用 debug 签名（和原来行为一致）
+            signingConfig System.getenv("KEYSTORE_PATH") ? signingConfigs.release : signingConfigs.debug
         }
     }
 

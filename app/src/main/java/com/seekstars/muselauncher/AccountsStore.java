@@ -29,18 +29,25 @@ public class AccountsStore {
     private static final String KEY_LANGUAGE = "app_language";
 
     private final KeyValueStore prefs;
+    private final ProxyCrypto proxyCrypto;
     private final List<Account> accounts = new ArrayList<>();
     private long nextId = 1;
     private long currentId = -1;
     private String loadNotice;
 
     public AccountsStore(Context ctx) {
-        this(new SharedPreferencesStore(ctx, PREFS));
+        this(new SharedPreferencesStore(ctx, PREFS), new ProxyCrypto());
     }
 
-    /** 测试用：注入任意键值实现 */
+    /** 测试用：注入任意键值实现（代理加密走默认 Keystore，JVM 上不可用时降级明文） */
     public AccountsStore(KeyValueStore store) {
+        this(store, new ProxyCrypto());
+    }
+
+    /** 测试用：注入键值实现 + 代理加密实现（可注入内存密钥测加解密）。 */
+    public AccountsStore(KeyValueStore store, ProxyCrypto crypto) {
         prefs = store;
+        proxyCrypto = crypto != null ? crypto : new ProxyCrypto();
         load();
     }
 
@@ -50,7 +57,9 @@ public class AccountsStore {
 
     private void load() {
         loadNotice = null;
+        proxyDecryptFailed = false;
         accounts.clear();
+        boolean needsMigration = false;
         List<Account> parsed = AccountJsonCodec.fromJsonOrNull(prefs.getString("list", "[]"));
         if (parsed == null) {
             String raw = prefs.getString("list", "");
@@ -62,14 +71,17 @@ public class AccountsStore {
             // 尝试从上一次保存前的备份自愈
             List<Account> recovered = AccountJsonCodec.fromJsonOrNull(prefs.getString("list_prev", null));
             if (recovered != null && !recovered.isEmpty()) {
+                needsMigration = decryptProxies(recovered);
                 accounts.addAll(recovered);
+                // 自愈成功即报 recovered（盖过前面的 corrupt；损坏原文已留底在 list_corrupt）
                 loadNotice = "recovered";
                 // 只写回 list 主键。此时 nextId/currentId 还没从磁盘读入，
                 // 绝不能走完整 save()（会用字段默认值 nextId=1 覆盖真实值，造成 id 冲突）
-                String json = AccountJsonCodec.toJson(accounts);
+                String json = toPersistedJson(accounts);
                 if (json != null) prefs.putString("list", json);
             }
         } else {
+            needsMigration = decryptProxies(parsed);
             accounts.addAll(parsed);
         }
         nextId = prefs.getLong("nextId", 1);
@@ -79,11 +91,82 @@ public class AccountsStore {
         } else if (findById(currentId) == null) {
             currentId = accounts.get(0).id;
         }
+        if (proxyDecryptFailed) loadNotice = "proxy-decrypt";
+        if (needsMigration) saveMigrated();
+    }
+
+    // ---------- 代理凭据加密（P1-1） ----------
+    // 磁盘形态：带账密的代理以 ENC1: 密文存放，无账密的代理仍明文存放
+    // （主机:端口本身不是秘密）。内存里的 Account.proxy 永远是明文，
+    // ProxyHelper / 测活 / 下载都直接用它。
+
+    private boolean proxyDecryptFailed = false;
+
+    /** 落盘形态：带账密则加密，否则原样。加密不可用时降级明文并记日志（不丢配置）。 */
+    private String toPersistedProxy(String proxy) {
+        if (proxy == null) return "";
+        if (!ProxyCrypto.hasCredentials(proxy)) return proxy;
+        String enc = proxyCrypto.encrypt(proxy);
+        if (enc != null) return enc;
+        // 加密不可用时降级明文，不丢配置。这里不用 Log：JVM 单元测试里
+        // android.util.Log 是桩实现会抛异常，而 save() 会吞掉异常导致保存静默失败。
+        return proxy;
+    }
+
+    /** 读盘形态：ENC1: 解密；发现明文凭据返回 true（需迁移写回）。解密失败记标记并清空该代理。 */
+    private boolean decryptProxies(List<Account> list) {
+        boolean needsMigration = false;
+        for (Account a : list) {
+            if (a.proxy == null) {
+                a.proxy = "";
+                continue;
+            }
+            if (ProxyCrypto.isEncrypted(a.proxy)) {
+                String plain = proxyCrypto.decrypt(a.proxy);
+                if (plain == null) {
+                    proxyDecryptFailed = true;
+                    a.proxy = "";
+                } else {
+                    a.proxy = plain;
+                }
+            } else if (ProxyCrypto.hasCredentials(a.proxy)) {
+                needsMigration = true;
+            }
+        }
+        return needsMigration;
+    }
+
+    /** 把账号列表序列化为落盘 JSON（代理已按落盘形态处理）。 */
+    private String toPersistedJson(List<Account> list) {
+        List<Account> copies = new ArrayList<>();
+        for (Account a : list) {
+            Account c = new Account(a.id, a.name);
+            c.avatar = a.avatar;
+            c.hasImage = a.hasImage;
+            c.shortcutToken = a.shortcutToken;
+            c.proxy = toPersistedProxy(a.proxy);
+            c.tags = a.tags != null ? new ArrayList<>(a.tags) : new ArrayList<>();
+            copies.add(c);
+        }
+        return AccountJsonCodec.toJson(copies);
+    }
+
+    /** 旧版明文凭据迁移：把加密形态写回 list，同时把滚动备份 list_prev 也换成
+     *  加密形态，磁盘上不再留明文凭据。 */
+    private void saveMigrated() {
+        String json = toPersistedJson(accounts);
+        if (json == null) return;
+        Map<String, Object> vals = new HashMap<>();
+        vals.put("list", json);
+        vals.put("list_prev", json);
+        vals.put("nextId", nextId);
+        vals.put("currentId", currentId);
+        prefs.commitAll(vals);
     }
 
     public synchronized boolean save() {
         try {
-            String json = AccountJsonCodec.toJson(accounts);
+            String json = toPersistedJson(accounts);
             if (json == null) return false;
             Map<String, Object> vals = new HashMap<>();
             String prevList = prefs.getString("list", null);
@@ -157,6 +240,95 @@ public class AccountsStore {
             currentId = accounts.isEmpty() ? -1 : accounts.get(0).id;
         }
         return save();
+    }
+
+    private int indexOf(long id) {
+        for (int i = 0; i < accounts.size(); i++) {
+            if (accounts.get(i).id == id) return i;
+        }
+        return -1;
+    }
+
+    /**
+     * 拖动排序：把账号移到目标位置。toIndex 越界时 clamp 到首/末位；
+     * 账号不存在或目标就是原位置时返回 false（不写盘）。
+     * 顺序随 list JSON 一起 save() 持久化，重启后仍在；
+     * 只改顺序，不动账号的登录数据、代理、改名等字段。
+     */
+    public synchronized boolean move(long id, int toIndex) {
+        int from = indexOf(id);
+        if (from < 0) return false;
+        int target = Math.max(0, Math.min(toIndex, accounts.size() - 1));
+        if (target == from) return false;
+        Account a = accounts.remove(from);
+        accounts.add(target, a);
+        return save();
+    }
+
+    /** 上移一位；已在首位时返回 false */
+    public synchronized boolean moveUp(long id) {
+        int i = indexOf(id);
+        if (i <= 0) return false;
+        return move(id, i - 1);
+    }
+
+    /** 下移一位；已在末位时返回 false */
+    public synchronized boolean moveDown(long id) {
+        int i = indexOf(id);
+        if (i < 0 || i >= accounts.size() - 1) return false;
+        return move(id, i + 1);
+    }
+
+    /**
+     * 导入备份的账号列表（AccountBackup.parseImport 的结果）。
+     * 按 id 去重合并（upsert）：备份里 id 已存在的账号，原地更新名称、代理、
+     * 标签、文字头像，不新建账号；id 不存在时才追加为新账号（保留原 id，
+     * 头像图片文件按 id 存放，同机恢复时可继续用），非法 id 时分配新 id。
+     * 这样同一份备份反复导入不会越导越多；新账号才追加到列表末尾，已有
+     * 账号保持原有顺序。图片头像与快捷方式令牌不随备份导出，导入后统一
+     * 为文字头像、无令牌。返回实际处理的条数（更新+新增，0 表示无可导入
+     * 内容，不写盘）。
+     */
+    public synchronized int importAccounts(List<Account> imported) {
+        if (imported == null || imported.isEmpty()) return 0;
+        int count = 0;
+        for (Account src : imported) {
+            if (src == null) continue;
+            String name = src.name == null || src.name.isEmpty()
+                    ? "Muse " + nextId : src.name;
+            Account existing = src.id > 0 ? findById(src.id) : null;
+            if (existing != null) {
+                // 已有账号：原地更新，不新建
+                existing.name = name;
+                existing.avatar = src.avatar == null || src.avatar.isEmpty() ? "m" : src.avatar;
+                existing.hasImage = false;
+                existing.shortcutToken = null;
+                existing.proxy = src.proxy == null ? "" : src.proxy;
+                existing.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
+                count++;
+                continue;
+            }
+            long id = src.id;
+            if (id <= 0) {
+                id = nextId++;
+            } else if (id >= nextId) {
+                nextId = id + 1;
+            }
+            Account a = new Account(id, name);
+            a.avatar = src.avatar == null || src.avatar.isEmpty() ? "m" : src.avatar;
+            a.hasImage = false;
+            a.shortcutToken = null;
+            a.proxy = src.proxy == null ? "" : src.proxy;
+            a.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
+            accounts.add(a);
+            count++;
+        }
+        if (count == 0) return 0;
+        if (currentId == -1 || findById(currentId) == null) {
+            currentId = accounts.get(0).id;
+        }
+        save();
+        return count;
     }
 
     public synchronized void setCurrent(long id) {

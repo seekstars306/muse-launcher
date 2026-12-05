@@ -26,8 +26,6 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -36,10 +34,15 @@ import java.util.UUID;
 public class AccountConfigActivity extends AppCompatActivity {
 
     private static final String TEST_URL = "https://www.gstatic.com/generate_204";
+    /** 出口 IP 查询（ip-api.com，无需 key）：测活成功后在同一 WebView 里再加载一次，
+     *  因此走同一代理（含 407 账密应答），不会绕过代理直连。只取 IP 与国家。 */
+    private static final String IP_LOOKUP_URL = "https://ip-api.com/json/?fields=status,query,country";
     private static final long TEST_TIMEOUT_MS = 10000;
-    /** Clash 默认端口：7890 混合(HTTP+SOCKS) / 7891 纯 HTTP / 7892 纯 SOCKS */
-    private static final int[] CLASH_PORTS = {7890, 7891, 7892};
-    private static final int PROBE_TIMEOUT_MS = 400;
+    /** Clash 本地监听端口扫描范围：7890..7899（FlClash 每组一个监听端口）。
+     *  协议由 ProxyProbe 逐口判定（先 HTTP/mixed，失败再试 SOCKS5），不再假设
+     *  全部是 HTTP —— 纯 SOCKS5 口也会被正确识别。 */
+    static final int CLASH_PORT_START = 7890;
+    static final int CLASH_PORT_END = 7899;
 
     private AccountsStore store;
     private Account account;
@@ -71,6 +74,8 @@ public class AccountConfigActivity extends AppCompatActivity {
     private WebView testWebView;
     private boolean testing = false;
     private boolean detecting = false;
+    /** 测活两阶段：generate_204 通过后，第二阶段在同一 WebView 加载 IP 查询页 */
+    private boolean ipLookupStage = false;
     /** proxy_save 调试模式：测活通过后自动入库（免触摸配置代理） */
     private boolean pendingSave = false;
     /** 测活时代理 URL 内嵌的账密（供 407 挑战应答） */
@@ -379,19 +384,38 @@ public class AccountConfigActivity extends AppCompatActivity {
         ProxyHelper.apply(proxy);
         testCreds = parseProxyCreds(proxy);
         final long start = SystemClock.uptimeMillis();
+        ipLookupStage = false;
 
         testWebView = new WebView(this);
         testWebView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView v, String url) {
-                finishTest(true, null, SystemClock.uptimeMillis() - start);
+                if (!testing) return;
+                if (!ipLookupStage) {
+                    // 第一阶段通过：同一 WebView 再加载出口 IP 查询页（走同一代理）
+                    ipLookupStage = true;
+                    v.loadUrl(IP_LOOKUP_URL);
+                    return;
+                }
+                // 第二阶段完成：读出页面里的 JSON 文本
+                v.evaluateJavascript("document.body ? document.body.innerText : ''",
+                        value -> {
+                            if (!testing) return;
+                            ExitIpInfo info = ExitIpInfo.parse(unquoteJsString(value));
+                            finishTestOkWithIp(info, SystemClock.uptimeMillis() - start);
+                        });
             }
 
             @Override
             public void onReceivedError(WebView v, WebResourceRequest request,
                                         WebResourceError error) {
                 if (request.isForMainFrame()) {
-                    finishTest(false, String.valueOf(error.getDescription()), 0);
+                    if (ipLookupStage) {
+                        // 测活本身已通过，只是 IP 查询失败：仍算通过，出口 IP 显示未知
+                        finishTestOkWithIp(null, SystemClock.uptimeMillis() - start);
+                    } else {
+                        finishTest(false, String.valueOf(error.getDescription()), 0);
+                    }
                 }
             }
 
@@ -424,6 +448,43 @@ public class AccountConfigActivity extends AppCompatActivity {
         return new String[]{creds.substring(0, c), creds.substring(c + 1)};
     }
 
+    /** evaluateJavascript 回调值是 JSON 字符串字面量（带双引号、转义），还原成原文 */
+    static String unquoteJsString(String value) {
+        if (value == null || "null".equals(value)) return null;
+        try {
+            // 借 JSON 解析做一次反转义：把值包成 ["..."] 再取出来
+            org.json.JSONArray arr = new org.json.JSONArray("[" + value + "]");
+            return arr.optString(0, null);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 测活成功后的收尾：清理 WebView 与超时定时器，显示“连接成功 · 出口 IP …”。 */
+    private void finishTestOkWithIp(ExitIpInfo info, long ms) {
+        if (!testing) return;
+        testing = false;
+        handler.removeCallbacks(timeoutRunnable);
+        if (testWebView != null) {
+            testWebView.destroy();
+            testWebView = null;
+        }
+        testBtn.setEnabled(true);
+        testBtn.setText(R.string.config_proxy_test);
+        String protocol = ProxyProbe.protocolLabel(proxyInput.getText().toString().trim());
+        String base = getString(R.string.config_proxy_ok) + "（" + ms + " ms）· " + protocol + " · "
+                + (info != null
+                ? getString(R.string.config_proxy_exit_ip_fmt, info.display())
+                : getString(R.string.config_proxy_exit_ip_unknown));
+        if (pendingSave) {
+            pendingSave = false;
+            persist();
+            testStatus.setText(getString(R.string.config_proxy_saved) + " · " + base);
+        } else {
+            testStatus.setText(base);
+        }
+    }
+
     // ---------- Clash 端口探测 ----------
 
     private void detectProxy() {
@@ -432,13 +493,14 @@ public class AccountConfigActivity extends AppCompatActivity {
         detectBtn.setEnabled(false);
         testStatus.setText(R.string.config_proxy_detecting);
         new Thread(() -> {
-            int port = probeLocalProxy();
+            ProxyProbe.Result found = ProxyProbe.probeRange(CLASH_PORT_START, CLASH_PORT_END);
             runOnUiThread(() -> {
                 detecting = false;
                 detectBtn.setEnabled(true);
-                if (port > 0) {
-                    proxyInput.setText(proxyUrlForPort(port));
-                    testStatus.setText(getString(R.string.config_proxy_detect_found, port));
+                if (found != null) {
+                    proxyInput.setText(found.proxyUrl());
+                    testStatus.setText(getString(R.string.config_proxy_detect_found,
+                            found.port, ProxyProbe.protocolLabel(found.proxyUrl())));
                 } else {
                     testStatus.setText(R.string.config_proxy_detect_none);
                 }
@@ -446,21 +508,19 @@ public class AccountConfigActivity extends AppCompatActivity {
         }).start();
     }
 
-    /** 探测本机 Clash 默认端口，返回首个在监听的端口，未找到返回 0 */
-    private static int probeLocalProxy() {
-        for (int p : CLASH_PORTS) {
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", p), PROBE_TIMEOUT_MS);
-                return p;
-            } catch (Exception ignored) {
-            }
-        }
-        return 0;
+    /** 探测本机 Clash 监听端口（7890..7899 顺序扫描），返回首个在监听的端口，未找到返回 0 */
+    static int probeLocalProxy() {
+        ProxyProbe.Result found = ProxyProbe.probeRange(CLASH_PORT_START, CLASH_PORT_END);
+        return found != null ? found.port : 0;
     }
 
-    private static String proxyUrlForPort(int port) {
-        // 7892 是纯 SOCKS，其余按 HTTP 混合端口处理
-        return (port == 7892 ? "socks5://" : "http://") + "127.0.0.1:" + port;
+    /** 按探测到的协议拼代理地址（兼容旧单参调用，默认 HTTP）。 */
+    static String proxyUrlForPort(int port) {
+        return ProxyProbe.proxyUrlFor(port, ProxyProbe.PROTOCOL_HTTP);
+    }
+
+    static String proxyUrlForPort(int port, String protocol) {
+        return ProxyProbe.proxyUrlFor(port, protocol);
     }
 
     private void finishTest(boolean ok, String err, long ms) {

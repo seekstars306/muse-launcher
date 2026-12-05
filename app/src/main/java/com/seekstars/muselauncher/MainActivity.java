@@ -5,6 +5,7 @@ import android.app.ActivityManager;
 import android.app.Dialog;
 import android.app.DownloadManager;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
@@ -35,6 +36,7 @@ import android.text.style.ForegroundColorSpan;
 import android.util.Base64;
 import android.util.Log;
 import android.util.SparseArray;
+import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
@@ -86,11 +88,18 @@ import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -131,6 +140,9 @@ public class MainActivity extends AppCompatActivity {
     private ImageButton btnCollapse;
     private LinearLayout railAvatars;
     private LinearLayout accountList;
+    // 拖动排序状态：正在被拖的账号 id（-1=无拖动），以及本次拖动是否已落点成功
+    private long draggingAccountId = -1;
+    private boolean dragDropHandled;
     private View searchBox;
     private ImageView searchIcon;
     private EditText searchInput;
@@ -206,6 +218,8 @@ public class MainActivity extends AppCompatActivity {
     private TextView btnCheckUpdate;
     private ActivityResultLauncher<Uri> pickDownloadDirLauncher;
     private ActivityResultLauncher<Intent> installPermissionLauncher;
+    private ActivityResultLauncher<String> backupExportLauncher;
+    private ActivityResultLauncher<String[]> backupImportLauncher;
 
     private static final String UPDATE_DOWNLOAD_TOKEN = "__app_update__";
     /** 闲置 30 秒自动回收下载工作线程，不下载时零后台线程常驻 */
@@ -315,6 +329,8 @@ public class MainActivity extends AppCompatActivity {
         btnCollapse = findViewById(R.id.btnCollapse);
         railAvatars = findViewById(R.id.railAvatars);
         accountList = findViewById(R.id.accountList);
+        // 抽屉账号列表是拖动排序的落点容器（长按行开始拖动，见 makeDrawerRow）
+        accountList.setOnDragListener(this::onAccountListDrag);
         searchBox = findViewById(R.id.searchBox);
         searchIcon = findViewById(R.id.searchIcon);
         searchInput = findViewById(R.id.drawerSearch);
@@ -391,6 +407,11 @@ public class MainActivity extends AppCompatActivity {
         });
         pickDownloadDirLauncher = registerForActivityResult(
                 new ActivityResultContracts.OpenDocumentTree(), this::onDownloadDirPicked);
+        backupExportLauncher = registerForActivityResult(
+                new ActivityResultContracts.CreateDocument("application/json"),
+                this::onBackupExportPicked);
+        backupImportLauncher = registerForActivityResult(
+                new ActivityResultContracts.OpenDocument(), this::onBackupImportPicked);
         installPermissionLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(), result -> {
                     File apk = pendingInstallApk;
@@ -906,6 +927,22 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
+        // 账号备份（导出 / 导入）：导出前先提示文件含代理账密
+        TextView gsBtnBackupExport = content.findViewById(R.id.gsBtnBackupExport);
+        TextView gsBtnBackupImport = content.findViewById(R.id.gsBtnBackupImport);
+        if (gsBtnBackupExport != null) {
+            gsBtnBackupExport.setOnClickListener(v -> {
+                dialog.dismiss();
+                exportBackup();
+            });
+        }
+        if (gsBtnBackupImport != null) {
+            gsBtnBackupImport.setOnClickListener(v -> {
+                dialog.dismiss();
+                importBackup();
+            });
+        }
+
         // 同步版本更新
         if (gsUpdateSub != null) {
             gsUpdateSub.setText(availableUpdate != null
@@ -950,6 +987,10 @@ public class MainActivity extends AppCompatActivity {
                 wv.setVisibility(keepAlive ? View.INVISIBLE : View.GONE);
                 if (keepAlive) wv.onResume();
                 else wv.onPause();
+                // P0-2：绝不向后台 WebView 注入自动审批脚本 —— 注入会触发它的页面
+                // 点击/发请求，而此时全局代理属于前台账号，流量就串了。后台页面的
+                // 审批脚本等它切回前台（或下次页面加载完成）时再同步。
+                continue;
             }
             if (wv.getUrl() == null || MuseUrlHelper.isMusePage(wv.getUrl())) {
                 wv.evaluateJavascript(js, null);
@@ -1020,6 +1061,8 @@ public class MainActivity extends AppCompatActivity {
                 wv.setVisibility(View.GONE);
                 wv.onPause();
             }
+            // P0-2：同上，任务探针脚本只注入当前 WebView，不向后台 WebView 注入。
+            if (wv != currentWebView) continue;
             if (wv.getUrl() == null || MuseUrlHelper.isMusePage(wv.getUrl())) {
                 wv.evaluateJavascript(js, null);
             }
@@ -1606,6 +1649,9 @@ public class MainActivity extends AppCompatActivity {
         }
         syncThemeCookie(a.id);
 
+        // P0-2：先按本账号重设代理，再加载 —— 新建 WebView 的首次加载也必须走本账号的代理。
+        // 调用方 switchTo() 已先设过一次，这里是双保险（渲染进程崩溃重建等路径也会走到这里）。
+        ProxyHelper.applyForAccount(a.id, a.proxy);
         loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
         Log.i("MusePerf", "load start id=" + a.id);
         wv.loadUrl(START_URL);
@@ -1906,7 +1952,7 @@ public class MainActivity extends AppCompatActivity {
         if (requestCode == REQ_CONFIG && resultCode == RESULT_OK && store != null) {
             store.reload();
             Account cur = store.findById(store.getCurrentId());
-            if (cur != null) ProxyHelper.apply(cur.proxy);
+            if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
             // 头像图片可能已更新，失效该账号的内存缓存再重渲染
             long changedId = data != null ? data.getLongExtra("account_id", -1) : -1;
             if (changedId >= 0) AvatarStore.evict(changedId);
@@ -1938,7 +1984,8 @@ public class MainActivity extends AppCompatActivity {
         renderAccounts();
         refreshLogged(false);
         Account cur = store.findById(store.getCurrentId());
-        ProxyHelper.apply(cur != null ? cur.proxy : "");
+        if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
+        else ProxyHelper.apply("");
     }
 
     @Override
@@ -2191,6 +2238,111 @@ public class MainActivity extends AppCompatActivity {
         store.setDownloadTreeUri("");
         refreshDownloadDirUi();
         toast(getString(R.string.toast_download_dir_reset));
+    }
+
+    // ---------- 账号备份（导出 / 导入） ----------
+    // 只备份账号列表（名称、代理、顺序、标签、文字头像），不含登录态、Cookie
+    // 与 WebView Profile 数据；恢复后需重新登录。导出文件含代理账密，导出前提示。
+
+    /** 导出时是否含代理凭据：默认 false，由导出弹窗里的勾选框决定。 */
+    private boolean pendingExportIncludeCreds = false;
+
+    private void exportBackup() {
+        if (store == null) return;
+        // P1-1：导出默认不含代理凭据；显式勾选“包含代理凭据”才含，且弹窗里有警告。
+        android.widget.LinearLayout layout = new android.widget.LinearLayout(this);
+        layout.setOrientation(android.widget.LinearLayout.VERTICAL);
+        int pad = dp(20);
+        layout.setPadding(pad, dp(8), pad, 0);
+        TextView warn = new TextView(this);
+        warn.setText(R.string.backup_warn_msg);
+        warn.setTextSize(15f);
+        layout.addView(warn);
+        android.widget.CheckBox includeCreds = new android.widget.CheckBox(this);
+        includeCreds.setText(R.string.backup_include_creds);
+        includeCreds.setChecked(false);
+        layout.addView(includeCreds);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.backup_warn_title)
+                .setView(layout)
+                .setNegativeButton(R.string.btn_cancel, null)
+                .setPositiveButton(R.string.gs_backup_export, (d, w) -> {
+                    if (backupExportLauncher == null) return;
+                    pendingExportIncludeCreds = includeCreds.isChecked();
+                    try {
+                        String name = "muse-launcher-accounts-"
+                                + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+                                        .format(new Date()) + ".json";
+                        backupExportLauncher.launch(name);
+                    } catch (Exception e) {
+                        toast(getString(R.string.toast_backup_export_failed));
+                    }
+                })
+                .show();
+    }
+
+    private void onBackupExportPicked(Uri uri) {
+        if (uri == null || store == null) return;
+        String json = AccountBackup.exportJson(store.all(), pendingExportIncludeCreds);
+        pendingExportIncludeCreds = false;
+        if (json == null) {
+            toast(getString(R.string.toast_backup_export_failed));
+            return;
+        }
+        try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+            if (out == null) throw new IOException("openOutputStream returned null");
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            toast(getString(R.string.toast_backup_export_ok));
+        } catch (Exception e) {
+            toast(getString(R.string.toast_backup_export_failed));
+        }
+    }
+
+    private void importBackup() {
+        if (backupImportLauncher == null) return;
+        try {
+            backupImportLauncher.launch(new String[]{"application/json"});
+        } catch (Exception e) {
+            toast(getString(R.string.toast_backup_import_failed));
+        }
+    }
+
+    private void onBackupImportPicked(Uri uri) {
+        if (uri == null || store == null) return;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("openInputStream returned null");
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int n;
+            while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+            String raw = buf.toString(StandardCharsets.UTF_8.name());
+            List<Account> parsed = AccountBackup.parseImport(raw);
+            if (parsed == null || parsed.isEmpty()) {
+                toast(getString(R.string.toast_backup_import_corrupt));
+                return;
+            }
+            // 先弹窗确认再导入：已有账号会被覆盖更新，不是不声不响新建
+            AccountBackup.ImportSummary summary =
+                    AccountBackup.summarize(store.all(), parsed);
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.backup_import_title)
+                    .setMessage(getString(R.string.backup_import_msg,
+                            summary.total, summary.update, summary.add))
+                    .setNegativeButton(R.string.btn_cancel, null)
+                    .setPositiveButton(R.string.gs_backup_import, (d, w) -> {
+                        int count = store.importAccounts(parsed);
+                        if (count <= 0) {
+                            toast(getString(R.string.toast_backup_import_corrupt));
+                            return;
+                        }
+                        renderAccounts();
+                        toast(getString(R.string.toast_backup_import_ok, count));
+                    })
+                    .show();
+        } catch (Exception e) {
+            toast(getString(R.string.toast_backup_import_failed));
+        }
     }
 
     private void refreshDownloadDirUi() {
@@ -3257,9 +3409,39 @@ public class MainActivity extends AppCompatActivity {
                                 return cancelFlag.get();
                             }
                         });
+                // P0-1：安装前校验 SHA256。没有校验文件、拉不到校验文件或哈希
+                // 对不上时一律拒绝安装并删除已下载的包（fail closed），绝不安装。
+                String shaError = null;
+                if (info.sha256Url == null || info.sha256Url.isEmpty()) {
+                    shaError = getString(R.string.toast_update_sha256_missing);
+                } else {
+                    try {
+                        String expected = AppUpdateHelper.fetchExpectedSha256(
+                                info.sha256Url, info.apkName, proxy);
+                        if (!AppUpdateHelper.verifyApkSha256(apk, expected)) {
+                            shaError = getString(R.string.toast_update_sha256_mismatch);
+                        }
+                    } catch (Exception e) {
+                        shaError = getString(R.string.toast_update_sha256_failed);
+                    }
+                }
+                final String shaErrorFinal = shaError;
+                if (shaErrorFinal != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    apk.delete();
+                }
                 runOnUiThread(() -> {
                     if (activeUpdateCancelFlag == cancelFlag) activeUpdateCancelFlag = null;
                     if (cancelFlag.get() || isFinishing() || isDestroyed()) return;
+                    if (shaErrorFinal != null) {
+                        if (UPDATE_DOWNLOAD_TOKEN.equals(bannerDownloadToken)) {
+                            bannerDownloadToken = null;
+                            bannerShowsApkReady = false;
+                            hideDownloadBannerAnimated();
+                        }
+                        toast(shaErrorFinal);
+                        return;
+                    }
                     pendingInstallApk = apk;
                     showUpdateReadyBanner(apk);
                     requestInstallApk(apk);
@@ -3400,7 +3582,9 @@ public class MainActivity extends AppCompatActivity {
         Account a = store.findById(id);
         if (a == null) return false;
         Account previous = store.findById(store.getCurrentId());
-        ProxyHelper.apply(a.proxy);
+        // P0-2 时序：先按目标账号设代理，再创建/加载它的 WebView，顺序不能反；
+        // 否则首个请求会走上一个账号的代理。
+        ProxyHelper.applyForAccount(a.id, a.proxy);
         WebView target = getOrCreateWebView(a);
         if (target == null) {
             ProxyHelper.apply(previous != null ? previous.proxy : "");
@@ -4066,8 +4250,122 @@ public class MainActivity extends AppCompatActivity {
                     renderAccounts();
                 }));
 
+        // 拖动排序：行上带账号 id 标签，落点时按它换算目标位置。
+        // 长按开始拖动（半透明反馈）；拖动框架起不来时弹出上移/下移菜单兜底。
+        row.setTag(a.id);
+        row.setOnLongClickListener(v -> {
+            ClipData clip = ClipData.newPlainText("muse-account", String.valueOf(a.id));
+            draggingAccountId = a.id;
+            dragDropHandled = false;
+            boolean started = v.startDragAndDrop(clip, new View.DragShadowBuilder(v), v, 0);
+            if (started) {
+                v.setAlpha(0.5f);
+            } else {
+                draggingAccountId = -1;
+                showReorderMenu(a);
+            }
+            return true;
+        });
+
         row.setOnClickListener(v -> switchTo(a.id, true));
         return row;
+    }
+
+    /** 抽屉账号列表的拖动落点处理（accountList 容器上的 OnDragListener）。 */
+    private boolean onAccountListDrag(View v, DragEvent event) {
+        if (accountList == null) return false;
+        switch (event.getAction()) {
+            case DragEvent.ACTION_DRAG_STARTED: {
+                ClipDescription desc = event.getClipDescription();
+                return desc != null && "muse-account".equals(desc.getLabel());
+            }
+            case DragEvent.ACTION_DRAG_LOCATION: {
+                // 拖到哪一行上方就把那行半透明，提示落点位置
+                for (int i = 0; i < accountList.getChildCount(); i++) {
+                    View child = accountList.getChildAt(i);
+                    child.setAlpha(event.getY() < child.getTop() + child.getHeight() / 2f ? 0.5f : 1f);
+                }
+                return true;
+            }
+            case DragEvent.ACTION_DRAG_EXITED: {
+                for (int i = 0; i < accountList.getChildCount(); i++) {
+                    accountList.getChildAt(i).setAlpha(1f);
+                }
+                return true;
+            }
+            case DragEvent.ACTION_DROP: {
+                long id = -1;
+                try {
+                    CharSequence text = event.getClipData().getItemAt(0).getText();
+                    if (text != null) id = Long.parseLong(text.toString());
+                } catch (Exception ignored) {
+                }
+                dragDropHandled = true;
+                draggingAccountId = -1;
+                if (id >= 0) {
+                    store.move(id, dropTargetIndex(event.getY(), id));
+                }
+                renderAccounts();
+                return true;
+            }
+            case DragEvent.ACTION_DRAG_ENDED: {
+                // 拖动没落点成功（中途取消/拖出列表）：恢复透明度，并弹出
+                // 上移/下移菜单兜底，保证在拖动框架不好用的机型上也能排序。
+                long id = draggingAccountId;
+                draggingAccountId = -1;
+                renderAccounts();
+                if (!dragDropHandled && id >= 0) {
+                    Account a = store.findById(id);
+                    if (a != null) showReorderMenu(a);
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * 按落点 Y 坐标换算 store 里的目标位置：取第一个中心线低于落点的可见行，
+     * 移到它在 store 中的位置；落到最后一行之下则移到末位。
+     * （搜索过滤时可见行是 store 的子集，按行上带的账号 id 换算，不按可见序号。）
+     */
+    private int dropTargetIndex(float y, long draggedId) {
+        if (accountList == null) return Math.max(0, store.all().size() - 1);
+        for (int i = 0; i < accountList.getChildCount(); i++) {
+            View child = accountList.getChildAt(i);
+            Object tag = child.getTag();
+            if (!(tag instanceof Long)) continue;
+            long childId = (Long) tag;
+            if (childId == draggedId) continue;
+            if (y < child.getTop() + child.getHeight() / 2f) {
+                for (int j = 0; j < store.all().size(); j++) {
+                    if (store.all().get(j).id == childId) return j;
+                }
+            }
+        }
+        return Math.max(0, store.all().size() - 1);
+    }
+
+    /** 排序兜底菜单：上移 / 下移 / 移到最前面 / 移到最后面（拖动失败时用）。 */
+    private void showReorderMenu(Account a) {
+        CharSequence[] items = new CharSequence[]{
+                getString(R.string.reorder_move_up),
+                getString(R.string.reorder_move_down),
+                getString(R.string.reorder_move_top),
+                getString(R.string.reorder_move_bottom)};
+        new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.reorder_title, a.name))
+                .setItems(items, (dialog, which) -> {
+                    boolean ok;
+                    if (which == 0) ok = store.moveUp(a.id);
+                    else if (which == 1) ok = store.moveDown(a.id);
+                    else if (which == 2) ok = store.move(a.id, 0);
+                    else ok = store.move(a.id, store.all().size() - 1);
+                    if (ok) renderAccounts();
+                })
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show();
     }
 
     /** 账号头像磁贴：图片头像（圆角位图）优先，否则文字磁贴（按字宽自动缩放，双字不换行不裁切） */
@@ -4144,6 +4442,10 @@ public class MainActivity extends AppCompatActivity {
             toast(getString(R.string.toast_store_recovered));
         } else if ("corrupt".equals(n)) {
             toast(getString(R.string.toast_store_corrupt));
+        } else if ("proxy-decrypt".equals(n)) {
+            // P1-1：Keystore 密钥丢了（换机/清数据后常见），加密的代理凭据解不开了，
+            // 该账号的代理已清空为跟随系统网络，需重新填代理。
+            toast(getString(R.string.toast_proxy_decrypt_failed));
         }
     }
 

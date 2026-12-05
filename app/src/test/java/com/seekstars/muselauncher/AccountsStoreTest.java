@@ -1,6 +1,7 @@
 package com.seekstars.muselauncher;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -276,6 +277,90 @@ public class AccountsStoreTest {
         s2.setDarkTheme(true);
         AccountsStore s3 = new AccountsStore(kv);
         assertTrue(s3.isDarkTheme());
+    }
+
+    // ---------- 拖动排序 move / moveUp / moveDown ----------
+
+    private java.util.List<Long> idsOf(AccountsStore s) {
+        java.util.List<Long> ids = new java.util.ArrayList<>();
+        for (Account a : s.all()) ids.add(a.id);
+        return ids;
+    }
+
+    private AccountsStore fourAccounts(FakeKv kv) {
+        AccountsStore s = new AccountsStore(kv);
+        s.addDefault();
+        s.addDefault();
+        s.addDefault();
+        s.addDefault();
+        return s;
+    }
+
+    @Test
+    public void move_up() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s = fourAccounts(kv);
+        assertTrue(s.moveUp(3L));
+        assertEquals(java.util.Arrays.asList(1L, 3L, 2L, 4L), idsOf(s));
+    }
+
+    @Test
+    public void move_down() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s = fourAccounts(kv);
+        assertTrue(s.moveDown(2L));
+        assertEquals(java.util.Arrays.asList(1L, 3L, 2L, 4L), idsOf(s));
+    }
+
+    @Test
+    public void move_toFirst() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s = fourAccounts(kv);
+        assertTrue(s.move(4L, 0));
+        assertEquals(java.util.Arrays.asList(4L, 1L, 2L, 3L), idsOf(s));
+    }
+
+    @Test
+    public void move_toLast() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s = fourAccounts(kv);
+        assertTrue(s.move(1L, 3));
+        assertEquals(java.util.Arrays.asList(2L, 3L, 4L, 1L), idsOf(s));
+    }
+
+    @Test
+    public void move_outOfBoundsClamps() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s = fourAccounts(kv);
+        assertTrue(s.move(2L, 99)); // 越界 → 末位
+        assertEquals(java.util.Arrays.asList(1L, 3L, 4L, 2L), idsOf(s));
+        assertTrue(s.move(2L, -5)); // 越界 → 首位
+        assertEquals(java.util.Arrays.asList(2L, 1L, 3L, 4L), idsOf(s));
+    }
+
+    @Test
+    public void move_samePositionReturnsFalse() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s = fourAccounts(kv);
+        String listBefore = kv.getString("list", null);
+        assertFalse(s.move(2L, 1));
+        assertFalse(s.moveUp(1L));   // 已在首位
+        assertFalse(s.moveDown(4L)); // 已在末位
+        assertFalse(s.move(99L, 0)); // 不存在的账号
+        assertEquals(java.util.Arrays.asList(1L, 2L, 3L, 4L), idsOf(s));
+        assertEquals(listBefore, kv.getString("list", null)); // 没写盘
+    }
+
+    @Test
+    public void move_persistsAcrossInstances() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s1 = fourAccounts(kv);
+        s1.move(4L, 0);
+        s1.rename(4L, "置顶号");
+        AccountsStore s2 = new AccountsStore(kv);
+        assertEquals(java.util.Arrays.asList(4L, 1L, 2L, 3L), idsOf(s2));
+        assertEquals("置顶号", s2.findById(4L).name);
+        assertEquals(4L, s2.getCurrentId()); // 移动不改变当前账号
     }
 
     /** 自定义下载目录默认空串，设置与重置跨实例持久化 */

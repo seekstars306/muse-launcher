@@ -21,16 +21,20 @@ import java.util.Locale;
 
 /**
  * 轻量级应用内在线升级工具（零常驻后台，直接对接 GitHub Releases）：
+ * - 更新源是 does00 fork 自己的 Releases（上游 seekstars306 的包不含 fork 功能，
+ *   绝不能从那里更新，否则会把 fork 功能覆盖掉）；
  * - 支持自动复刻当前账号代理访问 GitHub API 与下载 Release APK，代理失败自动回退直连；
  * - 语义化版本号比较，优先选择正式版 .apk 资产；
- * - 流式分块落盘到 cache/updates/，校验 APK ZIP 头，支持实时进度与随时取消。
+ * - 流式分块落盘到 cache/updates/，校验 APK ZIP 头，支持实时进度与随时取消；
+ * - 安装前校验 SHA256：Release 须附带 <apk>.sha256 文件，哈希对不上或没有
+ *   校验文件时拒绝安装（fail closed）。
  */
 public final class AppUpdateHelper {
 
     public static final String RELEASES_API_URL =
-            "https://api.github.com/repos/seekstars306/muse-launcher/releases/latest";
+            "https://api.github.com/repos/does00/muse-launcher/releases/latest";
     public static final String RELEASES_WEB_URL =
-            "https://github.com/seekstars306/muse-launcher/releases/latest";
+            "https://github.com/does00/muse-launcher/releases/latest";
     /** 自动静默检查更新的最小间隔（24 小时） */
     public static final long AUTO_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L;
 
@@ -46,9 +50,19 @@ public final class AppUpdateHelper {
         public final String apkName;
         public final long apkSizeBytes;
         public final String htmlUrl;
+        /** 随 Release 发布的 <apk>.sha256 文件下载地址；没有该资产时为空串。 */
+        public final String sha256Url;
+        public final String sha256Name;
 
         public ReleaseInfo(String tagName, String versionName, String title, String notes,
                            String apkUrl, String apkName, long apkSizeBytes, String htmlUrl) {
+            this(tagName, versionName, title, notes, apkUrl, apkName, apkSizeBytes, htmlUrl,
+                    "", "");
+        }
+
+        public ReleaseInfo(String tagName, String versionName, String title, String notes,
+                           String apkUrl, String apkName, long apkSizeBytes, String htmlUrl,
+                           String sha256Url, String sha256Name) {
             this.tagName = tagName;
             this.versionName = versionName;
             this.title = title;
@@ -57,6 +71,8 @@ public final class AppUpdateHelper {
             this.apkName = apkName;
             this.apkSizeBytes = apkSizeBytes;
             this.htmlUrl = htmlUrl;
+            this.sha256Url = sha256Url == null ? "" : sha256Url;
+            this.sha256Name = sha256Name == null ? "" : sha256Name;
         }
     }
 
@@ -162,6 +178,8 @@ public final class AppUpdateHelper {
             String bestName = "";
             long bestSize = 0L;
             int bestScore = -1;
+            String sha256Url = "";
+            String sha256Name = "";
             JSONArray assets = root.optJSONArray("assets");
             if (assets != null) {
                 for (int i = 0; i < assets.length(); i++) {
@@ -171,6 +189,15 @@ public final class AppUpdateHelper {
                     String url = asset.optString("browser_download_url", "").trim();
                     if (name.isEmpty() || url.isEmpty()) continue;
                     String lower = name.toLowerCase(Locale.ROOT);
+                    if (lower.endsWith(".sha256")) {
+                        // 校验文件：优先取与 APK 同名的 <apk>.sha256，其次取第一个
+                        if (sha256Url.isEmpty()
+                                || (!bestName.isEmpty() && name.equals(bestName + ".sha256"))) {
+                            sha256Url = url;
+                            sha256Name = name;
+                        }
+                        continue;
+                    }
                     if (!lower.endsWith(".apk")) continue;
                     if (lower.contains("androidtest")) continue;
                     int score = 10;
@@ -184,7 +211,8 @@ public final class AppUpdateHelper {
                     }
                 }
             }
-            return new ReleaseInfo(tag, ver, title, notes, bestUrl, bestName, bestSize, htmlUrl);
+            return new ReleaseInfo(tag, ver, title, notes, bestUrl, bestName, bestSize, htmlUrl,
+                    sha256Url, sha256Name);
         } catch (Exception e) {
             return null;
         }
@@ -326,6 +354,96 @@ public final class AppUpdateHelper {
                 && header[1] == 0x4B
                 && header[2] == 0x03
                 && header[3] == 0x04;
+    }
+
+    // ---------- SHA256 校验（P0-1） ----------
+
+    /** 流式计算文件的 SHA256（小写 hex）；文件不存在或读失败返回 null。 */
+    public static String sha256Hex(File file) {
+        if (file == null || !file.exists()) return null;
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[65536];
+            try (InputStream in = new java.io.FileInputStream(file)) {
+                int n;
+                while ((n = in.read(buf)) != -1) md.update(buf, 0, n);
+            }
+            StringBuilder sb = new StringBuilder(64);
+            for (byte b : md.digest()) sb.append(String.format(Locale.ROOT, "%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * 解析 .sha256 文件内容（sha256sum 格式：{@code <hash>  <文件名>}，或裸 hash）。
+     * 文件名对得上 APK 名的优先；否则取第一个合法的 64 位 hex。
+     */
+    public static String parseSha256File(String content, String apkName) {
+        if (content == null || content.trim().isEmpty()) return null;
+        String fallback = null;
+        for (String line : content.split("\n")) {
+            String t = line.trim();
+            if (t.isEmpty()) continue;
+            String[] parts = t.split("\\s+");
+            String hash = parts[0].toLowerCase(Locale.ROOT);
+            if (!hash.matches("[0-9a-f]{64}")) continue;
+            if (fallback == null) fallback = hash;
+            if (apkName != null && !apkName.isEmpty()) {
+                for (int i = 1; i < parts.length; i++) {
+                    String name = parts[i].replaceFirst("^\\*", "");
+                    if (apkName.equals(name)) return hash;
+                }
+            }
+        }
+        return fallback;
+    }
+
+    /** 校验下载好的 APK 与期望哈希是否一致；任一为空返回 false。 */
+    public static boolean verifyApkSha256(File apk, String expectedHex) {
+        if (apk == null || expectedHex == null) return false;
+        String actual = sha256Hex(apk);
+        return actual != null && actual.equalsIgnoreCase(expectedHex.trim());
+    }
+
+    /** 拉取 .sha256 文件并解析出期望哈希（优先走账号代理，失败回退直连）。 */
+    public static String fetchExpectedSha256(String sha256Url, String apkName, String proxyUrl)
+            throws IOException {
+        IOException firstErr = null;
+        if (proxyUrl != null && !proxyUrl.trim().isEmpty()) {
+            try {
+                return fetchSha256Once(sha256Url, apkName, proxyUrl.trim());
+            } catch (IOException e) {
+                firstErr = e;
+            }
+        }
+        try {
+            return fetchSha256Once(sha256Url, apkName, null);
+        } catch (IOException directErr) {
+            throw firstErr != null ? firstErr : directErr;
+        }
+    }
+
+    private static String fetchSha256Once(String sha256Url, String apkName, String proxyUrl)
+            throws IOException {
+        HttpURLConnection conn = openConnectionWithRedirects(
+                sha256Url, proxyUrl, "text/plain", 10000, 12000);
+        try (InputStream in = conn.getInputStream()) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(256);
+            byte[] buf = new byte[1024];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+                if (out.size() > 16 * 1024) throw new IOException("Checksum file too large");
+            }
+            String expected = parseSha256File(
+                    new String(out.toByteArray(), StandardCharsets.UTF_8), apkName);
+            if (expected == null) throw new IOException("Invalid checksum file");
+            return expected;
+        } finally {
+            conn.disconnect();
+        }
     }
 
     private static HttpURLConnection openConnectionWithRedirects(
