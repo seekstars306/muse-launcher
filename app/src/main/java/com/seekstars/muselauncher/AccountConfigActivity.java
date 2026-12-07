@@ -520,6 +520,7 @@ public class AccountConfigActivity extends AppCompatActivity {
         ipLookupStage = false;
 
         testWebView = new WebView(this);
+        testWebView.getSettings().setJavaScriptEnabled(true);
         testWebView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView v, String url) {
