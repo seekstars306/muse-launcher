@@ -2,6 +2,9 @@
 
 <p align="center">
   <a href="#简体中文">简体中文</a> · <a href="#english">English</a>
+  <br>
+  <strong>多端版本 / Platforms:</strong>
+  Android（当前） · <a href="https://github.com/seekstars306/muse-launcher-windows">Windows 版</a> · <a href="https://github.com/seekstars306/muse-launcher-ios">iOS 原生版</a> · <a href="https://github.com/seekstars306/muse-launcher-plugins">插件市场</a>
 </p>
 
 <p align="center">
@@ -21,6 +24,8 @@
 ## 简体中文
 
 **把 muse.ai 网页版变成一个真正的 Android 应用**：每个账号一个完全隔离的运行环境、每个账号可配独立代理、支持全屏沉浸浏览与中英双语切换。原生壳 + WebView，轻量无广告、无任何数据上报。
+
+> 📱 **其他平台**：[Windows 桌面版](https://github.com/seekstars306/muse-launcher-windows) · [iOS 原生版（iPhone / iPad）](https://github.com/seekstars306/muse-launcher-ios) · [官方插件市场](https://github.com/seekstars306/muse-launcher-plugins)
 
 ### ✨ 为什么需要它
 
@@ -136,6 +141,8 @@ adb shell am start -n com.seekstars.muselauncher/.MainActivity \
 ## English
 
 **Turn the muse.ai web app into a true multi-account Android app**: every account runs in a completely isolated WebView profile with its own proxy, custom avatar, fullscreen mode, and built-in Chinese/English UI switching. Lightweight native shell + AndroidX WebView, zero ads, zero telemetry.
+
+> 📱 **Other Platforms**: [Windows Desktop Edition](https://github.com/seekstars306/muse-launcher-windows) · [iOS Native Edition (iPhone / iPad)](https://github.com/seekstars306/muse-launcher-ios) · [Official Plugins Registry](https://github.com/seekstars306/muse-launcher-plugins)
 
 ### ✨ Highlights
 
