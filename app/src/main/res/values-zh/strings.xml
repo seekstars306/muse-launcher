@@ -495,19 +495,16 @@
 
     <!-- 强制重连、启动待机与鸿蒙兼容模式 -->
     <string name="cd_reconnect">重新连接</string>
-    <string name="cd_disconnect_account">休眠并退出登录</string>
+    <string name="cd_disconnect_account">移入休眠组</string>
     <string name="toast_reconnecting">正在重新连接「%s」…</string>
-    <string name="toast_account_disconnected">已移入休眠组并退出登录：「%s」</string>
-    <string name="hibernate_confirm_title">移入休眠组并退出登录</string>
-    <string name="hibernate_confirm_msg">将「%s」移入休眠组后，会立即关闭其页面并清除该账号的登录状态，同时从左侧快捷栏隐藏。\n\n后续在侧栏「休眠组」点击「登录」即可立刻移出休眠组并重新登录。</string>
-    <string name="hibernate_confirm_ok">休眠并退出</string>
+    <string name="toast_account_disconnected">已将「%s」移入休眠组（已离线，登录态已保留）</string>
     <string name="hibernate_group_title">休眠组</string>
-    <string name="hibernate_group_sub_fmt">%d 个账号 · 已退出登录</string>
-    <string name="hibernate_member_sub">已休眠 · 已退出登录</string>
-    <string name="hibernate_btn_login">登录</string>
-    <string name="hibernate_menu_login">登录并移出休眠组</string>
-    <string name="toast_hibernate_tap_hint">「%s」处于休眠组，点击右侧「登录」按钮即可移出并重新登录</string>
-    <string name="toast_hibernate_woken">已将「%s」移出休眠组，请重新登录</string>
+    <string name="hibernate_group_sub_fmt">%d 个账号 · 已离线（保留登录态）</string>
+    <string name="hibernate_member_sub">已休眠 · 登录态已保留</string>
+    <string name="hibernate_btn_login">启用</string>
+    <string name="hibernate_menu_login">启用并移出休眠组</string>
+    <string name="toast_hibernate_tap_hint">「%s」处于休眠组，点击右侧「启用」按钮即可移出并恢复上线</string>
+    <string name="toast_hibernate_woken">已将「%s」移出休眠组并恢复上线</string>
     <string name="gs_auto_load_title">启动时自动加载账号</string>
     <string name="gs_auto_load_sub_on">已开启 · 打开应用时自动进入上次使用的账号</string>
     <string name="gs_auto_load_sub_off">已关闭 · 启动后进入待机页，由你按需点选启用哪个账号</string>

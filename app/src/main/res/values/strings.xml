@@ -495,19 +495,16 @@
 
     <!-- Reconnect, Standby & HarmonyOS Compatibility -->
     <string name="cd_reconnect">Reconnect / Reload</string>
-    <string name="cd_disconnect_account">Hibernate &amp; Sign Out</string>
+    <string name="cd_disconnect_account">Move to Hibernated</string>
     <string name="toast_reconnecting">Reconnecting %s…</string>
-    <string name="toast_account_disconnected">Moved %s to Hibernated &amp; signed out</string>
-    <string name="hibernate_confirm_title">Hibernate &amp; Sign Out</string>
-    <string name="hibernate_confirm_msg">Moving \"%s\" to the Hibernated group will close its session, sign it out, and hide it from the quick sidebar.\n\nTap \"Sign In\" inside the Hibernated group anytime to move it back and sign in again.</string>
-    <string name="hibernate_confirm_ok">Hibernate &amp; Sign Out</string>
+    <string name="toast_account_disconnected">Moved %s to Hibernated (offline, login kept)</string>
     <string name="hibernate_group_title">Hibernated</string>
-    <string name="hibernate_group_sub_fmt">%d account(s) · Signed out</string>
-    <string name="hibernate_member_sub">Hibernated · Signed out</string>
-    <string name="hibernate_btn_login">Sign In</string>
-    <string name="hibernate_menu_login">Sign In &amp; Restore</string>
-    <string name="toast_hibernate_tap_hint">\"%s\" is hibernated — tap \"Sign In\" to restore it</string>
-    <string name="toast_hibernate_woken">Restored \"%s\" from Hibernated — please sign in</string>
+    <string name="hibernate_group_sub_fmt">%d account(s) · Offline (login kept)</string>
+    <string name="hibernate_member_sub">Hibernated · Login kept</string>
+    <string name="hibernate_btn_login">Wake</string>
+    <string name="hibernate_menu_login">Wake &amp; Restore</string>
+    <string name="toast_hibernate_tap_hint">\"%s\" is hibernated — tap \"Wake\" to restore it</string>
+    <string name="toast_hibernate_woken">Restored \"%s\" from Hibernated</string>
     <string name="gs_auto_load_title">Auto-load Account on Startup</string>
     <string name="gs_auto_load_sub_on">On · Automatically opens the last used account on launch</string>
     <string name="gs_auto_load_sub_off">Off · Starts in standby so you choose which account to connect</string>

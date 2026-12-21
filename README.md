@@ -41,7 +41,7 @@ Muse Launcher 用 AndroidX WebView 的 **Multi-Profile** 能力，给每个账�
 
 | 功能 | 说明 |
 |---|---|
-| 🛠️ 代理中继与额度看板（v1.7.1） | 内置本地代理转发层（原生支持**带账密 SOCKS5 / HTTP / HTTPS**、断网/切 VPN 自动重连与 407 失效代理精准诊断/一键直连）、侧栏展开态**周额进度条 + 刷新日期 + 剩余词元（xxxB）**、**休眠组**（移入即退出登录防误触，点「登录」立即移出）、Muse 角色头像/名称手动一键同步、全屏返回键优先网页后退、鸿蒙 6 / 旧版 WebView 兼容模式 |
+| 🛠️ 代理中继与额度看板（v1.7.1） | 内置本地代理转发层（原生支持**带账密 SOCKS5 / HTTP / HTTPS**、断网/切 VPN 自动重连与 407 失效代理精准诊断/一键直连）、侧栏展开态**周额进度条 + 刷新日期 + 剩余词元（xxxB）**、**休眠组**（移入即离线并隐藏防误触，完整保留登录态，点「启用」一键恢复上线）、Muse 角色头像/名称手动一键同步、全屏返回键优先网页后退、鸿蒙 6 / 旧版 WebView 兼容模式 |
 | 🧩 扩展插件市场（v1.7.0） | 主程序保持零内置游戏，支持接入官方 [muse-launcher-plugins](https://github.com/seekstars306/muse-launcher-plugins) 在线商店与本地 `.zip` 导入；16:9 实机封面图、PC / 手机平台兼容性徽标与筛选、本地离线缩略图缓存，以及隔离沙箱 Bridge v1（Muse 燃料桥接 + 本地存储 + 语音识别） |
 | 🔗 合并会话 / 联合工作组（v1.6.0 · 初步测试） | 将多个隔离账号合并为一个统一工作组：**周额最优先自动无感切号**（全员周额耗尽前绝不偷偷扣余额，全耗尽后弹窗确认再切余额模式）、**跨号图文 / 250MB 视频流式无缝续聊**（双缓冲切换 + 原生风格上下文缝合 + 临时媒体阅后即焚）、**统一原生对话列表**（支持新旁聊/已有旁聊直接打开、成员变动导致失效会话可见并可一键恢复）、**与普通账号齐平的完整配置**（头像/名称/代理/标签/桌面快捷方式）与极简零滑动顶栏。*该功能经初步测试，使用中如有问题欢迎通过 Issue 反馈。* |
 | 🔐 多账号完全隔离 | 每账号独立 WebView Profile，Cookie / 存储 / 登录态互不相通 |
@@ -148,7 +148,7 @@ adb shell am start -n com.seekstars.muselauncher/.MainActivity \
 
 | Feature | Description |
 |---|---|
-| 🛠️ Proxy Relay & Quota Bars (v1.7.1) | Built-in local proxy relay (native **authenticated SOCKS5 / HTTP / HTTPS**, auto-recovery on network/VPN switch, 407 proxy diagnosis & one-tap clear-to-direct), expanded sidebar **weekly quota progress bars + refresh date + remaining tokens (`xxxB`)**, **Hibernated Group** (signs out on hibernate, restores on explicit Sign In), manual Muse character avatar/name sync, smarter fullscreen Back key priority, and HarmonyOS / WebView <115 compatibility mode |
+| 🛠️ Proxy Relay & Quota Bars (v1.7.1) | Built-in local proxy relay (native **authenticated SOCKS5 / HTTP / HTTPS**, auto-recovery on network/VPN switch, 407 proxy diagnosis & one-tap clear-to-direct), expanded sidebar **weekly quota progress bars + refresh date + remaining tokens (`xxxB`)**, **Hibernated Group** (goes offline while keeping login state intact, restores on explicit Wake), manual Muse character avatar/name sync, smarter fullscreen Back key priority, and HarmonyOS / WebView <115 compatibility mode |
 | 🧩 Plugin Market & Sandbox (v1.7.0) | Zero bundled games inside the APK — install on-demand from the official [muse-launcher-plugins](https://github.com/seekstars306/muse-launcher-plugins) catalog or local `.zip` packages, with 16:9 cover thumbnails, PC/Mobile compatibility badges & filters, offline thumbnail cache, and isolated Bridge v1 sandbox (Muse fuel + local storage + voice) |
 | 🔗 Merged Sessions / Workgroup (v1.6.0 · Beta) | Merge multiple isolated accounts into one unified workspace: **weekly-quota-first silent auto-handoff** (never silently spends paid balance while any member has weekly quota; prompts once before using balance only when all weekly quotas are exhausted), **cross-account image & 250 MB streamed video continuation** with native-style context stitching and ephemeral media cleanup, **unified native conversation list** (works in new and existing side chats, surfaces unavailable threads after member changes with one-tap recovery), full config parity (avatar, name, proxy, tags, shortcuts), and a minimal zero-scroll top bar. *Preliminarily tested — please report any issues via GitHub Issues.* |
 | 🔐 True Account Isolation | Dedicated AndroidX WebView `Profile` per account — cookies, storage, and login sessions never mix |

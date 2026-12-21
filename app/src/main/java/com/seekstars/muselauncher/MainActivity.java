@@ -4459,26 +4459,20 @@ public class MainActivity extends AppCompatActivity {
         toast(getString(R.string.toast_reconnecting, a.name));
     }
 
-    /** 弹确认框后再移入休眠组并退出登录，避免误触清空登录态。 */
+    /**
+     * 移入休眠组（离线但保留登录态）：
+     * 1. 关闭并销毁该账号 WebView，彻底停止后台网络与资源占用；
+     * 2. 完整保留该账号独立 Profile 的 Cookie 与 WebStorage，后续唤醒无需重新输账密登录；
+     * 3. 标记 hibernated=true 并持久化，从左侧快捷栏隐藏、收纳到侧栏「休眠组」；
+     * 4. 若当前正在显示该账号，释放代理并切回待机选号页。
+     */
     private void disconnectAccount(long id) {
         if (store == null || isFinishing() || isDestroyed()) return;
         Account a = store.findById(id);
         if (a == null || a.hibernated) return;
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.hibernate_confirm_title)
-                .setMessage(getString(R.string.hibernate_confirm_msg, a.name))
-                .setNegativeButton(R.string.btn_cancel, null)
-                .setPositiveButton(R.string.hibernate_confirm_ok, (d, w) -> performHibernateAccount(id))
-                .show();
+        performHibernateAccount(id);
     }
 
-    /**
-     * 移入休眠组并退出登录：
-     * 1. 关闭并销毁该账号 WebView；
-     * 2. 清空独立 Profile Cookie 与 WebStorage，确保彻底退出登录；
-     * 3. 标记 hibernated=true 并持久化，从左侧快捷栏隐藏、移入侧栏「休眠组」；
-     * 4. 若当前正在显示该账号，释放代理并切回待机选号页。
-     */
     private void performHibernateAccount(long id) {
         if (store == null) return;
         Account a = store.findById(id);
@@ -4492,25 +4486,8 @@ public class MainActivity extends AppCompatActivity {
             destroyWebView(old);
         }
 
-        // 清空该账号独立 Profile 的 Cookie 与本地存储（鸿蒙兼容单 Profile 模式不清空全局共享存储，避免影响其他账号）
-        if (multiProfileSupported && profileStore != null) {
-            try {
-                Profile p = profileStore.getProfile(profileName(id));
-                if (p != null) {
-                    p.getCookieManager().removeAllCookies(null);
-                    p.getCookieManager().flush();
-                    p.getWebStorage().deleteAllData();
-                }
-            } catch (Exception ignored) {
-            }
-        }
-
+        // 保留独立 Profile 的 Cookie、WebStorage 与额度缓存，仅离线收纳到休眠组，唤醒时无需重新登录
         a.hibernated = true;
-        a.logged = false;
-        a.weeklyPercentUsed = -1;
-        a.weeklyResetAtMs = 0L;
-        a.topupBalance = -1L;
-        a.topupLabel = "";
         store.save();
 
         if (wasCurrent) {
@@ -4531,7 +4508,7 @@ public class MainActivity extends AppCompatActivity {
         toast(getString(R.string.toast_account_disconnected, a.name));
     }
 
-    /** 在「休眠组」中点击「登录」按钮：立即移出休眠组并打开该账号进入登录页。 */
+    /** 在「休眠组」中点击「启用」按钮：立即移出休眠组并直接以原登录态恢复上线。 */
     private void wakeHibernatedAccount(long id) {
         if (store == null) return;
         Account a = store.findById(id);
@@ -4542,6 +4519,7 @@ public class MainActivity extends AppCompatActivity {
         }
         renderAccounts();
         switchTo(id, true);
+        refreshLogged(true);
         if (drawerLayout != null && drawerContent != null && drawerLayout.isDrawerOpen(drawerContent)) {
             drawerLayout.closeDrawer(drawerContent);
         }
@@ -4770,10 +4748,6 @@ public class MainActivity extends AppCompatActivity {
         for (int i = probeIndex; i < end; i++) {
             Account a = probeQueue.get(i);
             if (a.hibernated) {
-                if (a.logged) {
-                    a.logged = false;
-                    probeChanged = true;
-                }
                 continue;
             }
             try {
