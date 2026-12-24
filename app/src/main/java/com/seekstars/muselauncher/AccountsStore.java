@@ -35,6 +35,11 @@ public class AccountsStore {
     private static final String KEY_AUTO_LOAD_ON_STARTUP = "auto_load_on_startup";
     private static final String KEY_WEBVIEW_COMPAT_DISMISSED = "webview_compat_dismissed";
     private static final String KEY_SUBSCRIPTION_ACTION_ID = "muse_sub_action_id";
+    private static final String KEY_NETWORK_CONCURRENCY = "muse_network_concurrency";
+
+    public static final int DEFAULT_NETWORK_CONCURRENCY = 1;
+    public static final int MIN_NETWORK_CONCURRENCY = 1;
+    public static final int MAX_NETWORK_CONCURRENCY = 4;
 
     private final KeyValueStore prefs;
     private final ProxyCrypto proxyCrypto;
@@ -451,6 +456,21 @@ public class AccountsStore {
 
     public synchronized void setPluginFuelDemoMode(boolean demo) {
         prefs.putBoolean(KEY_PLUGIN_FUEL_DEMO, demo);
+    }
+
+    public static int clampNetworkConcurrency(int value) {
+        if (value < MIN_NETWORK_CONCURRENCY) return MIN_NETWORK_CONCURRENCY;
+        if (value > MAX_NETWORK_CONCURRENCY) return MAX_NETWORK_CONCURRENCY;
+        return value;
+    }
+
+    /** Muse 互联建连并发数（1=逐个前台最省内存；2~4=主号驻留前台，子号后台静默并行建链） */
+    public synchronized int getNetworkConcurrency() {
+        return clampNetworkConcurrency((int) prefs.getLong(KEY_NETWORK_CONCURRENCY, DEFAULT_NETWORK_CONCURRENCY));
+    }
+
+    public synchronized void setNetworkConcurrency(int value) {
+        prefs.putLong(KEY_NETWORK_CONCURRENCY, clampNetworkConcurrency(value));
     }
 
     /** 可选自定义插件清单 HTTPS 地址（空串表示默认官方插件源） */
