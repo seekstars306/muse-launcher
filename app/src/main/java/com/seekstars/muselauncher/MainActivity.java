@@ -128,6 +128,7 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Collections;
@@ -156,6 +157,7 @@ public class MainActivity extends AppCompatActivity {
     private static final int REQ_SHARED_EXPORT_ZIP = 10005;
     private static final int REQ_SHARED_IMPORT_ZIP = 10006;
     private static final int REQ_PLUGIN_MIC = 10007;
+    private static final int REQ_POST_NOTIFICATIONS = 10008;
     private static final long SHARED_FEED_ARM_MS = 45_000L;
     private static final String PLUGIN_SANDBOX_PROFILE = "plugin_sandbox";
     private static final long MIN_SPLASH_MS = 500;
@@ -255,6 +257,12 @@ public class MainActivity extends AppCompatActivity {
     private TextView updateVersionSub;
     private final TaskBoardStore taskBoard = new TaskBoardStore();
     private boolean taskBoardEnabled;
+    private boolean systemNotificationsEnabled;
+    private String notifyIntentToken = "";
+    private final NotificationProbeHelper.NotificationThrottle notifyThrottle =
+            new NotificationProbeHelper.NotificationThrottle();
+    private final Map<Long, Integer> lastTitleUnreadByAccount = new ConcurrentHashMap<>();
+    private Runnable pendingRefreshNotifyCard;
     private boolean showingTaskTab;
     private boolean taskListDirty = true;
     private View railTaskWrap;
@@ -392,6 +400,9 @@ public class MainActivity extends AppCompatActivity {
     private boolean pluginPeekingMuse;
     private long activeFuelAccountId = -1L;
     private String activeFuelRequestId;
+    private final MuseTextChannelRouter textChannelRouter = new MuseTextChannelRouter();
+    private final Map<String, TextChannelCallback> textChannelCallbacks = new HashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong textChannelSeq = new java.util.concurrent.atomic.AtomicLong(1L);
     private String pendingPluginSttLang;
     private volatile String cachedPluginContextJson = "{}";
     private final List<String> fuelDebugLog = new ArrayList<>();
@@ -571,6 +582,9 @@ public class MainActivity extends AppCompatActivity {
         globalSettingsTitle = findViewById(R.id.globalSettingsTitle);
         globalSettingsBadge = findViewById(R.id.globalSettingsBadge);
         autoApproveLevel = store.getAutoApproveLevel();
+        systemNotificationsEnabled = store.isSystemNotificationsEnabled();
+        notifyIntentToken = store.getOrCreateNotifyIntentToken();
+        MuseNotificationManager.ensureChannels(this);
         updateBadgeDot = findViewById(R.id.updateBadgeDot);
         updateVersionSub = findViewById(R.id.updateVersionSub);
         if (downloadBanner != null) {
@@ -841,8 +855,12 @@ public class MainActivity extends AppCompatActivity {
         Intent launchIntent = getIntent();
         boolean shortcutIntent = ShortcutsHelper.isShortcutIntent(launchIntent);
         boolean viaShortcut = savedInstanceState == null && handleShortcutIntent(launchIntent);
+        boolean viaNotify = !viaShortcut && savedInstanceState == null && handleNotificationIntent(launchIntent);
+        if (viaNotify) {
+            consumeNotificationIntent(launchIntent);
+        }
 
-        if (!viaShortcut) {
+        if (!viaShortcut && !viaNotify) {
             Long cur = store.getCurrentId();
             Account curAcct = (cur != null && cur >= 0) ? store.findById(cur) : null;
             if (store.all().isEmpty()) {
@@ -887,9 +905,50 @@ public class MainActivity extends AppCompatActivity {
         if (shortcutIntent) {
             handleShortcutIntent(launchIntent);
             consumeShortcutIntent(launchIntent);
+        } else if (MuseNotificationManager.isNotificationIntent(launchIntent, notifyIntentToken)) {
+            handleNotificationIntent(launchIntent);
+            consumeNotificationIntent(launchIntent);
         } else if (launchIntent != null) {
             handleLaunchExtras(launchIntent);
         }
+    }
+
+    private void consumeNotificationIntent(Intent intent) {
+        if (intent == null) return;
+        Intent consumed = new Intent(intent);
+        consumed.removeExtra(MuseNotificationManager.EXTRA_NOTIFY_ACCOUNT_ID);
+        consumed.removeExtra(MuseNotificationManager.EXTRA_NOTIFY_CHAT_URL);
+        consumed.removeExtra(MuseNotificationManager.EXTRA_NOTIFY_TOKEN);
+        setIntent(consumed);
+    }
+
+    private boolean handleNotificationIntent(Intent intent) {
+        if (!MuseNotificationManager.isNotificationIntent(intent, notifyIntentToken)) return false;
+        long accId = intent.getLongExtra(MuseNotificationManager.EXTRA_NOTIFY_ACCOUNT_ID, -1L);
+        String chatUrl = intent.getStringExtra(MuseNotificationManager.EXTRA_NOTIFY_CHAT_URL);
+        if (accId <= 0L) return false;
+        MuseNotificationManager.cancelForAccount(this, accId);
+        notifyThrottle.resetAccount(accId);
+        Account a = store.findById(accId);
+        if (a == null) return false;
+        if (a.hibernated) {
+            hibernatedGroupExpanded = true;
+            renderAccounts();
+            if (drawerLayout != null && drawerContent != null) {
+                drawerLayout.openDrawer(drawerContent);
+            }
+            toast(getString(R.string.toast_hibernate_tap_hint, a.name));
+            return true;
+        }
+        boolean switched = switchTo(a.id, false);
+        if (switched && chatUrl != null && !chatUrl.trim().isEmpty() && MuseUrlHelper.isMusePage(chatUrl)) {
+            WebView wv = webViews.get(a.id);
+            String curUrl = wv != null ? wv.getUrl() : null;
+            if (wv != null && (curUrl == null || !curUrl.equals(chatUrl.trim()))) {
+                wv.loadUrl(chatUrl.trim());
+            }
+        }
+        return switched;
     }
 
     /** 消费一次性启动参数，避免退出全屏/切号后重建 Activity 又重放旧快捷方式。 */
@@ -1297,6 +1356,64 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
+        // 系统通知提醒（适配 Android 13+ POST_NOTIFICATIONS，标注账号名并支持点击直达）
+        TextView gsNotifySub = content.findViewById(R.id.gsNotifySub);
+        TextView gsBtnNotifyTest = content.findViewById(R.id.gsBtnNotifyTest);
+        TextView gsBtnNotifications = content.findViewById(R.id.gsBtnNotifications);
+        Runnable refreshNotifyCard = () -> {
+            Context cardCtx = themedContext();
+            int grayText = ContextCompat.getColor(cardCtx, R.color.btn_gray_text);
+            boolean sysAllowed = MuseNotificationManager.areSystemNotificationsEnabled(this);
+            boolean effectiveOn = systemNotificationsEnabled && sysAllowed;
+            if (gsNotifySub != null) {
+                if (effectiveOn) {
+                    gsNotifySub.setText(R.string.gs_notify_sub_on);
+                } else if (systemNotificationsEnabled && !sysAllowed) {
+                    gsNotifySub.setText(R.string.gs_notify_sub_denied);
+                } else {
+                    gsNotifySub.setText(R.string.gs_notify_sub_off);
+                }
+            }
+            if (gsBtnNotifications != null) {
+                gsBtnNotifications.setText(effectiveOn ? R.string.gs_state_on : R.string.gs_state_off);
+                gsBtnNotifications.setBackground(ContextCompat.getDrawable(cardCtx,
+                        effectiveOn ? R.drawable.bg_blue_btn : R.drawable.bg_editbtn));
+                gsBtnNotifications.setTextColor(effectiveOn ? 0xFFFFFFFF : grayText);
+            }
+            if (gsBtnNotifyTest != null) {
+                gsBtnNotifyTest.setVisibility(effectiveOn ? View.VISIBLE : View.GONE);
+            }
+        };
+        refreshNotifyCard.run();
+        if (gsBtnNotifications != null) {
+            gsBtnNotifications.setOnClickListener(v -> {
+                boolean sysAllowed = MuseNotificationManager.areSystemNotificationsEnabled(this);
+                if (systemNotificationsEnabled && sysAllowed) {
+                    setSystemNotificationsEnabled(false);
+                    refreshNotifyCard.run();
+                    return;
+                }
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
+                        && !MuseNotificationManager.hasPostPermission(this)) {
+                    pendingRefreshNotifyCard = refreshNotifyCard;
+                    ActivityCompat.requestPermissions(
+                            this,
+                            new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                            REQ_POST_NOTIFICATIONS);
+                    return;
+                }
+                if (!MuseNotificationManager.areSystemNotificationsEnabled(this)) {
+                    showNotificationPermissionSettingsDialog();
+                    return;
+                }
+                setSystemNotificationsEnabled(true);
+                refreshNotifyCard.run();
+            });
+        }
+        if (gsBtnNotifyTest != null) {
+            gsBtnNotifyTest.setOnClickListener(v -> sendTestSystemNotification());
+        }
+
         // Muse 互联建连并发数（1~4）
         TextView gsNetConcSub = content.findViewById(R.id.gsNetConcSub);
         TextView gsBtnNetConcHelp = content.findViewById(R.id.gsBtnNetConcHelp);
@@ -1504,6 +1621,7 @@ public class MainActivity extends AppCompatActivity {
         if (activePlugin != null && activeFuelAccountId > 0L) {
             ids.add(activeFuelAccountId);
         }
+        ids.addAll(textChannelRouter.getProtectedAccountIds());
         return ids;
     }
 
@@ -1570,11 +1688,182 @@ public class MainActivity extends AppCompatActivity {
         return false;
     }
 
+    private boolean hasSystemNotificationsKeepAlive() {
+        return systemNotificationsEnabled && MuseNotificationManager.areSystemNotificationsEnabled(this);
+    }
+
     private boolean shouldKeepInactiveWebViewAlive(long accountId) {
         return autoApproveLevel >= AutoApproveHelper.LEVEL_MULTI_ACCOUNT
                 || (taskBoardEnabled && taskBoard.hasRunningTask(accountId))
                 || (activePlugin != null && activeFuelAccountId == accountId)
-                || isNetworkPoolAutoApproveRequired(accountId);
+                || textChannelRouter.isProtected(accountId)
+                || isNetworkPoolAutoApproveRequired(accountId)
+                || hasSystemNotificationsKeepAlive();
+    }
+
+    private void setSystemNotificationsEnabled(boolean enabled) {
+        systemNotificationsEnabled = enabled;
+        store.setSystemNotificationsEnabled(enabled);
+        if (enabled) {
+            MuseNotificationManager.ensureChannels(this);
+        }
+        String js = NotificationProbeHelper.buildSyncScript(enabled);
+        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+            long accId = en.getKey();
+            WebView wv = en.getValue();
+            if (wv == null) continue;
+            if (wv != currentWebView) {
+                boolean keepAlive = shouldKeepInactiveWebViewAlive(accId);
+                wv.setVisibility(keepAlive ? View.INVISIBLE : View.GONE);
+                if (keepAlive) wv.onResume();
+                else wv.onPause();
+            }
+            if (wv.getUrl() == null || MuseUrlHelper.isMusePage(wv.getUrl())) {
+                wv.evaluateJavascript(js, null);
+            }
+        }
+        refreshGlobalSettingsBadgeUi();
+        toast(getString(enabled ? R.string.toast_notify_on : R.string.toast_notify_off));
+    }
+
+    private void showNotificationPermissionSettingsDialog() {
+        new AlertDialog.Builder(this,
+                darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+                        : androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert)
+                .setTitle(R.string.notify_perm_denied_title)
+                .setMessage(R.string.notify_perm_denied_msg)
+                .setNegativeButton(R.string.btn_cancel, null)
+                .setPositiveButton(R.string.notify_perm_open_settings,
+                        (d, w) -> MuseNotificationManager.openAppNotificationSettings(this))
+                .show();
+    }
+
+    private void sendTestSystemNotification() {
+        if (!MuseNotificationManager.areSystemNotificationsEnabled(this)) {
+            showNotificationPermissionSettingsDialog();
+            return;
+        }
+        long targetId = store.getCurrentId();
+        Account target = targetId > 0L ? store.findById(targetId) : null;
+        if (target == null) {
+            for (Account a : store.all()) {
+                if (a != null && !a.hibernated) {
+                    target = a;
+                    break;
+                }
+            }
+        }
+        long accId = target != null ? target.id : 1L;
+        String name = target != null ? target.name : "Muse";
+        boolean ok = MuseNotificationManager.postAccountNotification(
+                this,
+                accId,
+                MuseNotificationManager.CHANNEL_MESSAGES,
+                getString(R.string.notify_test_title_fmt, name),
+                getString(R.string.notify_test_body),
+                "",
+                notifyIntentToken);
+        if (ok) {
+            toast(getString(R.string.toast_notify_test_sent));
+        } else {
+            showNotificationPermissionSettingsDialog();
+        }
+    }
+
+    private void maybeNotifyAccountEvent(long accountId, String category, String channelId,
+                                         String title, String body, String chatUrl, String fingerprint) {
+        if (!NotificationProbeHelper.shouldNotify(
+                systemNotificationsEnabled, inBackground, accountId, store.getCurrentId())) {
+            return;
+        }
+        if (!MuseNotificationManager.areSystemNotificationsEnabled(this)) return;
+        if (!notifyThrottle.tryAcquire(accountId, category, fingerprint, System.currentTimeMillis())) {
+            return;
+        }
+        MuseNotificationManager.postAccountNotification(
+                this, accountId, channelId, title, body, chatUrl, notifyIntentToken);
+    }
+
+    private void maybeNotifyUnreadFromTitle(long accountId, int unreadCount, String url) {
+        if (unreadCount <= 0) return;
+        Account a = store != null ? store.findById(accountId) : null;
+        String name = a != null ? a.name : ("Muse " + accountId);
+        maybeNotifyAccountEvent(
+                accountId,
+                NotificationProbeHelper.TYPE_MESSAGE,
+                MuseNotificationManager.CHANNEL_MESSAGES,
+                getString(R.string.notify_title_message_fmt, name),
+                getString(R.string.notify_body_message_unread_fmt, unreadCount),
+                url,
+                "title:" + unreadCount);
+    }
+
+    private void maybeNotifyTaskEvent(long accountId, TaskBoardStore.ParsedTaskEvent ev) {
+        if (ev == null) return;
+        Account a = store != null ? store.findById(accountId) : null;
+        String name = a != null ? a.name : ("Muse " + accountId);
+        if ("completed".equals(ev.type)) {
+            String body = (ev.title != null && !ev.title.isEmpty())
+                    ? ev.title
+                    : ((ev.summary != null && !ev.summary.isEmpty())
+                    ? ev.summary : getString(R.string.notify_body_task_done_default));
+            maybeNotifyAccountEvent(
+                    accountId,
+                    NotificationProbeHelper.TYPE_TASK_DONE,
+                    MuseNotificationManager.CHANNEL_TASKS,
+                    getString(R.string.notify_title_task_done_fmt, name),
+                    body,
+                    ev.url,
+                    "done:" + body);
+        } else if ("review".equals(ev.type)) {
+            String body = (ev.summary != null && !ev.summary.isEmpty())
+                    ? ev.summary
+                    : ((ev.title != null && !ev.title.isEmpty())
+                    ? ev.title : getString(R.string.notify_body_approval_default));
+            maybeNotifyAccountEvent(
+                    accountId,
+                    NotificationProbeHelper.TYPE_APPROVAL,
+                    MuseNotificationManager.CHANNEL_APPROVALS,
+                    getString(R.string.notify_title_approval_fmt, name),
+                    body,
+                    ev.url,
+                    "review:" + body);
+        }
+    }
+
+    private void handleNotifyProbeEvent(long accountId, NotificationProbeHelper.ParsedNotifyEvent ev) {
+        if (ev == null) return;
+        Account a = store != null ? store.findById(accountId) : null;
+        String name = a != null ? a.name : ("Muse " + accountId);
+        if (NotificationProbeHelper.TYPE_APPROVAL.equals(ev.type)) {
+            // 若该账号已启用自动审批（或处于 Muse 互联自动放行组内），跳过审批告警以免打扰
+            if (isNetworkPoolAutoApproveRequired(accountId)
+                    || autoApproveLevel >= AutoApproveHelper.LEVEL_MULTI_ACCOUNT) {
+                return;
+            }
+            String body = !ev.summary.isEmpty() ? ev.summary
+                    : (!ev.title.isEmpty() ? ev.title : getString(R.string.notify_body_approval_default));
+            maybeNotifyAccountEvent(
+                    accountId,
+                    NotificationProbeHelper.TYPE_APPROVAL,
+                    MuseNotificationManager.CHANNEL_APPROVALS,
+                    getString(R.string.notify_title_approval_fmt, name),
+                    body,
+                    ev.url,
+                    "ap:" + body);
+        } else if (NotificationProbeHelper.TYPE_MESSAGE.equals(ev.type)) {
+            String body = !ev.summary.isEmpty()
+                    ? ev.summary
+                    : getString(R.string.notify_body_message_unread_fmt, Math.max(1, ev.count));
+            maybeNotifyAccountEvent(
+                    accountId,
+                    NotificationProbeHelper.TYPE_MESSAGE,
+                    MuseNotificationManager.CHANNEL_MESSAGES,
+                    getString(R.string.notify_title_message_fmt, name),
+                    body,
+                    ev.url,
+                    "msg:" + body);
+        }
     }
 
     private void setAutoApproveLevel(int level) {
@@ -1684,6 +1973,9 @@ public class MainActivity extends AppCompatActivity {
         }
         if (taskBoardEnabled) {
             parts.add(getString(R.string.gs_badge_task));
+        }
+        if (hasSystemNotificationsKeepAlive()) {
+            parts.add(getString(R.string.gs_badge_notify));
         }
         if (sharedSpaceEnabled) {
             parts.add(getString(R.string.gs_badge_shared));
@@ -2159,6 +2451,9 @@ public class MainActivity extends AppCompatActivity {
                     if (taskBoardEnabled) {
                         view.evaluateJavascript(TaskProbeHelper.buildStartScript(), null);
                     }
+                    if (systemNotificationsEnabled) {
+                        view.evaluateJavascript(NotificationProbeHelper.buildStartScript(), null);
+                    }
                     onWebViewPoolPageFinished(view, a.id, url);
                     if (pendingNetProvisionAccountId == a.id && pendingNetProvisionAction != null) {
                         Runnable act = pendingNetProvisionAction;
@@ -2208,7 +2503,8 @@ public class MainActivity extends AppCompatActivity {
                         pendingProfileSyncAccountId = -1L;
                         view.postDelayed(() -> executeOnlineProfileSyncOnWebView(view, a.id), 900L);
                     }
-                    if (activePlugin != null && a.id == activeFuelAccountId && !isPluginUsingDemoFuel()) {
+                    if ((activePlugin != null && a.id == activeFuelAccountId && !isPluginUsingDemoFuel())
+                            || textChannelRouter.isProtected(a.id)) {
                         view.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
                     }
                 }
@@ -2347,6 +2643,16 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onReceivedTitle(WebView view, String title) {
+                super.onReceivedTitle(view, title);
+                int curUnread = NotificationProbeHelper.parseTitleUnreadCount(title);
+                Integer prev = lastTitleUnreadByAccount.put(a.id, curUnread);
+                if (prev != null && curUnread > prev && systemNotificationsEnabled) {
+                    maybeNotifyUnreadFromTitle(a.id, curUnread, view != null ? view.getUrl() : "");
+                }
+            }
+
+            @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
                 enterCustomFullscreenVideo(view, callback);
             }
@@ -2369,6 +2675,7 @@ public class MainActivity extends AppCompatActivity {
 
         wv.addJavascriptInterface(new MuseDownloadBridge(), "MuseDownload");
         wv.addJavascriptInterface(new MuseTaskBridge(a.id), "MuseTask");
+        wv.addJavascriptInterface(new MuseNotifyBridge(a.id), "MuseNotify");
         wv.addJavascriptInterface(new MusePoolBridge(a.id), "MusePool");
         wv.addJavascriptInterface(new MuseFuelNativeBridge(a.id), "MuseFuelNative");
         final WebView downloadWebView = wv;
@@ -2683,6 +2990,17 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions,
                                            @NonNull int[] grantResults) {
+        if (requestCode == REQ_POST_NOTIFICATIONS) {
+            Runnable refresh = pendingRefreshNotifyCard;
+            pendingRefreshNotifyCard = null;
+            if (MuseNotificationManager.areSystemNotificationsEnabled(this)) {
+                setSystemNotificationsEnabled(true);
+            } else {
+                showNotificationPermissionSettingsDialog();
+            }
+            if (refresh != null) refresh.run();
+            return;
+        }
         if (requestCode == REQ_PLUGIN_MIC) {
             String lang = pendingPluginSttLang;
             pendingPluginSttLang = null;
@@ -2863,6 +3181,11 @@ public class MainActivity extends AppCompatActivity {
         renderAccounts();
         refreshLogged(false);
         Account cur = store.findById(store.getCurrentId());
+        if (cur != null) {
+            MuseNotificationManager.cancelForAccount(this, cur.id);
+            notifyThrottle.resetAccount(cur.id);
+        }
+        refreshGlobalSettingsBadgeUi();
         boolean longBackground = backgroundedAtMs > 0
                 && (SystemClock.uptimeMillis() - backgroundedAtMs) >= STALE_BACKGROUND_RESET_MS;
         boolean needNetworkRecovery = networkResetNeeded || longBackground;
@@ -2900,7 +3223,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
-        boolean keepAlivePool = hasActiveNetworkPoolKeepAlive();
+        boolean keepAlivePool = hasActiveNetworkPoolKeepAlive() || hasSystemNotificationsKeepAlive();
         if (currentWebView != null && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND && !keepAlivePool) {
             currentWebView.onPause();
         }
@@ -2932,7 +3255,7 @@ public class MainActivity extends AppCompatActivity {
         super.onStop();
         inBackground = true;
         backgroundedAtMs = SystemClock.uptimeMillis();
-        boolean keepAlivePool = hasActiveNetworkPoolKeepAlive();
+        boolean keepAlivePool = hasActiveNetworkPoolKeepAlive() || hasSystemNotificationsKeepAlive();
         if (!isChangingConfigurations() && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND && !keepAlivePool) {
             scheduleDelayedEviction();
         }
@@ -3036,6 +3359,9 @@ public class MainActivity extends AppCompatActivity {
             if (activePlugin != null && id == activeFuelAccountId) {
                 continue;
             }
+            if (textChannelRouter.isProtected(id)) {
+                continue;
+            }
             WebView removed = webViews.remove(id);
             if (removed != null) {
                 webLoaded.remove((int) id);
@@ -3061,6 +3387,7 @@ public class MainActivity extends AppCompatActivity {
             view.stopLoading();
             view.removeJavascriptInterface("MuseDownload");
             view.removeJavascriptInterface("MuseTask");
+            view.removeJavascriptInterface("MuseNotify");
             view.removeJavascriptInterface("MusePool");
             view.removeJavascriptInterface("MuseFuelNative");
             view.setWebChromeClient(null);
@@ -3589,6 +3916,9 @@ public class MainActivity extends AppCompatActivity {
                         ev.summary,
                         System.currentTimeMillis());
                 if (!changed) return;
+                if ("completed".equals(ev.type) || "review".equals(ev.type)) {
+                    maybeNotifyTaskEvent(accountId, ev);
+                }
                 if ("completed".equals(ev.type)
                         && wv != currentWebView
                         && !shouldKeepInactiveWebViewAlive(accountId)) {
@@ -3596,6 +3926,32 @@ public class MainActivity extends AppCompatActivity {
                     wv.setVisibility(View.GONE);
                 }
                 renderTaskBoard();
+            });
+        }
+    }
+
+    private final class MuseNotifyBridge {
+        private final long accountId;
+
+        MuseNotifyBridge(long accountId) {
+            this.accountId = accountId;
+        }
+
+        @JavascriptInterface
+        public void onNotifyEvent(String json) {
+            if (!systemNotificationsEnabled || json == null || json.length() > 8_192) return;
+            NotificationProbeHelper.ParsedNotifyEvent ev = NotificationProbeHelper.parseEventJson(json);
+            if (ev == null) return;
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed() || !systemNotificationsEnabled) return;
+                if (store.findById(accountId) == null) return;
+                WebView wv = webViews.snapshot().get(accountId);
+                if (wv == null) return;
+                String currentUrl = wv.getUrl();
+                if (currentUrl != null && !currentUrl.isEmpty() && !MuseUrlHelper.isMusePage(currentUrl)) {
+                    return;
+                }
+                handleNotifyProbeEvent(accountId, ev);
             });
         }
     }
@@ -4807,6 +5163,8 @@ public class MainActivity extends AppCompatActivity {
         }
         // 目标准备成功后才发布选中账号，避免失败时画面/代理/账号互相错位。
         store.setCurrent(id);
+        MuseNotificationManager.cancelForAccount(this, id);
+        notifyThrottle.resetAccount(id);
         lastLoadedCurrentProxy = a.proxy != null ? a.proxy.trim() : "";
         if (standbyState != null) standbyState.setVisibility(View.GONE);
         if (currentWebView != null && currentWebView != target) {
@@ -6281,6 +6639,8 @@ public class MainActivity extends AppCompatActivity {
             o.put("accountId", acc != null ? acc.id : -1L);
             o.put("accountName", acc != null ? acc.name : "");
             o.put("accountLoggedIn", acc != null && acc.logged);
+            o.put("supportsTextChannel", true);
+            o.put("multiAccountAllowed", activePlugin != null && activePlugin.manifest.hasPermission("muse.fuel.multi"));
             o.put("darkTheme", darkTheme);
             o.put("language", isChineseUi() ? "zh" : "en");
         } catch (Exception ignored) {
@@ -7255,6 +7615,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void closeActivePlugin() {
+        String closingId = activePlugin != null ? activePlugin.manifest.id : null;
+        if (closingId != null && !closingId.isEmpty()) {
+            releaseTextChannelOwner(pluginTextChannelOwner(closingId));
+        }
         if (activeFuelAccountId >= 0) {
             WebView fuelWv = webViews != null ? webViews.get(activeFuelAccountId) : null;
             if (fuelWv != null) {
@@ -7376,11 +7740,405 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    // ---------- 内部纯文字快速通道 API（MuseTextChannel：多账号隔离直连，零前台切换） ----------
+
+    /** 纯文字快速通道回调：可被任意宿主内部模块或插件桥直接复用。 */
+    public interface TextChannelCallback {
+        default void onSent(String requestId, long accountId) {
+        }
+
+        default void onDelta(String requestId, long accountId, String text) {
+        }
+
+        void onDone(String requestId, long accountId, String text, long durationMs, boolean truncated);
+
+        void onError(String requestId, long accountId, String code, String message);
+    }
+
+    private static String pluginTextChannelOwner(String pluginId) {
+        return "plugin:" + (pluginId == null ? "" : pluginId);
+    }
+
+    /** 列出当前可用于纯文字快速通道的非休眠账号列表（供内部模块与授权插件使用，线程安全）。 */
+    public List<Account> listTextChannelAccounts() {
+        List<Account> out = new ArrayList<>();
+        if (store == null) return out;
+        synchronized (store) {
+            for (Account a : store.all()) {
+                if (a != null && !a.hibernated && a.id > 0L) {
+                    out.add(a);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** 保活并错峰后台预热指定账号的独立 WebView（绝不切换用户当前前台页面）。 */
+    public void pinTextChannelAccounts(String ownerTag, Collection<Long> accountIds) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            textChannelRouter.pinAccounts(ownerTag, accountIds);
+            if (accountIds == null || accountIds.isEmpty()) return;
+            int idx = 0;
+            for (Long id : accountIds) {
+                if (id == null || id <= 0L) continue;
+                final long accId = id;
+                final long delayMs = idx * 240L;
+                idx++;
+                if (delayMs == 0L) {
+                    warmTextChannelAccount(accId, null);
+                } else {
+                    mainHandler.postDelayed(() -> {
+                        if (!isFinishing() && !isDestroyed() && textChannelRouter.isProtected(accId)) {
+                            warmTextChannelAccount(accId, null);
+                        }
+                    }, delayMs);
+                }
+            }
+        });
+    }
+
+    /** 后台预热单个账号的纯文字旁聊通道（仅用于 MuseTextChannel）：冷启动直达 /thread/new，绝不污染主对话 /，绝不切换前台。 */
+    public void warmTextChannelAccount(long accountId, Runnable onReady) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            Account acc = store != null ? store.findById(accountId) : null;
+            if (acc == null || acc.hibernated) {
+                if (onReady != null) onReady.run();
+                return;
+            }
+            WebView existing = webViews != null ? webViews.get(accountId) : null;
+            boolean alreadyLoaded = existing != null
+                    && Boolean.TRUE.equals(webLoaded.get((int) accountId))
+                    && MuseUrlHelper.isMusePage(existing.getUrl());
+            if (alreadyLoaded) {
+                if (existing != currentWebView) {
+                    existing.setFocusable(false);
+                    existing.setFocusableInTouchMode(false);
+                    existing.setVisibility(View.INVISIBLE);
+                }
+                existing.onResume();
+                existing.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
+                // 若后台已加载的账号停留在主对话 /，预热阶段直接静默切到空白旁聊 /thread/new
+                if (existing != currentWebView && !MuseTextChannelRouter.isSideChatUrl(existing.getUrl())) {
+                    final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean(false);
+                    Runnable once = () -> {
+                        if (!fired.compareAndSet(false, true)) return;
+                        if (isFinishing() || isDestroyed()) return;
+                        WebView w = webViews != null ? webViews.get(accountId) : null;
+                        if (w != null) {
+                            w.onResume();
+                            w.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
+                        }
+                        if (onReady != null) onReady.run();
+                    };
+                    List<Runnable> list = pendingNetReadyCallbacks.get(accountId);
+                    if (list == null) {
+                        list = new ArrayList<>();
+                        pendingNetReadyCallbacks.put(accountId, list);
+                    }
+                    list.add(once);
+                    existing.loadUrl(MuseTextChannelRouter.SIDE_CHAT_NEW_URL);
+                    mainHandler.postDelayed(once, 4500L);
+                    return;
+                }
+                if (onReady != null) onReady.run();
+                return;
+            }
+            // 冷启动：直接创建隐藏态 WebView 并初始加载旁聊页 /thread/new（不改动既有 ensureBackgroundWebViewReady）
+            WebView created = getOrCreateWebView(acc, MuseTextChannelRouter.SIDE_CHAT_NEW_URL, false);
+            if (created == null) {
+                if (onReady != null) onReady.run();
+                return;
+            }
+            if (created != currentWebView) {
+                created.setFocusable(false);
+                created.setFocusableInTouchMode(false);
+                created.setVisibility(View.INVISIBLE);
+                created.onResume();
+                if (currentWebView != null) {
+                    currentWebView.bringToFront();
+                    currentWebView.requestFocus();
+                }
+            }
+            final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean(false);
+            Runnable once = () -> {
+                if (!fired.compareAndSet(false, true)) return;
+                if (isFinishing() || isDestroyed()) return;
+                WebView readyWv = webViews != null ? webViews.get(accountId) : null;
+                if (readyWv != null) {
+                    if (readyWv != currentWebView) {
+                        readyWv.setFocusable(false);
+                        readyWv.setFocusableInTouchMode(false);
+                        readyWv.setVisibility(View.INVISIBLE);
+                        if (currentWebView != null) {
+                            currentWebView.bringToFront();
+                            currentWebView.requestFocus();
+                        }
+                    }
+                    readyWv.onResume();
+                    readyWv.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
+                }
+                if (onReady != null) onReady.run();
+            };
+            List<Runnable> list = pendingNetReadyCallbacks.get(accountId);
+            if (list == null) {
+                list = new ArrayList<>();
+                pendingNetReadyCallbacks.put(accountId, list);
+            }
+            list.add(once);
+            mainHandler.postDelayed(once, 9000L);
+        });
+    }
+
+    /**
+     * 内部纯文字快速通道核心入口：向指定 accountId 直发一轮纯文字请求。
+     * 跨账号真并发，同账号自动按 FIFO 串行排队，且绝不切换当前前台账号页。
+     */
+    public String sendTextChannelTurn(
+            String requestId,
+            long accountId,
+            String prompt,
+            boolean newChat,
+            String stopMarker,
+            String ownerTag,
+            TextChannelCallback callback) {
+        final String reqId = (requestId != null && !requestId.trim().isEmpty())
+                ? requestId.trim()
+                : ("itc_" + accountId + "_" + textChannelSeq.getAndIncrement() + "_" + System.currentTimeMillis());
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) {
+                if (callback != null) callback.onError(reqId, accountId, "HOST_CLOSED", "Host activity closed");
+                return;
+            }
+            Account acc = store != null ? store.findById(accountId) : null;
+            if (acc == null) {
+                if (callback != null) callback.onError(reqId, accountId, "ACCOUNT_NOT_FOUND", "Target Muse account not found");
+                return;
+            }
+            if (acc.hibernated) {
+                if (callback != null) callback.onError(reqId, accountId, "ACCOUNT_HIBERNATED", "Target Muse account is hibernated");
+                return;
+            }
+            if (prompt == null || prompt.trim().isEmpty()) {
+                if (callback != null) callback.onError(reqId, accountId, "EMPTY_PROMPT", "Prompt is empty");
+                return;
+            }
+            MuseTextChannelRouter.Request req = new MuseTextChannelRouter.Request(
+                    reqId, accountId, prompt, newChat, stopMarker, ownerTag, System.currentTimeMillis());
+            MuseTextChannelRouter.EnqueueResult res = textChannelRouter.enqueue(req);
+            if (!res.accepted) {
+                if (callback != null) callback.onError(reqId, accountId, "DUPLICATE_REQUEST", "Request could not be enqueued");
+                return;
+            }
+            if (callback != null) {
+                textChannelCallbacks.put(reqId, callback);
+            }
+            appendFuelLog("tc enqueue req=" + reqId + " acc=" + acc.name + "(" + accountId + ") startNow=" + res.startNow
+                    + " q=" + res.queueDepth + " newChat=" + newChat + " len=" + prompt.length());
+            if (res.startNow) {
+                dispatchTextChannelRequest(req);
+            }
+        });
+        return reqId;
+    }
+
+    private void dispatchTextChannelRequest(final MuseTextChannelRouter.Request req) {
+        if (req == null || isFinishing() || isDestroyed()) return;
+        if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+
+        final Account targetAcc = store != null ? store.findById(req.accountId) : null;
+        if (targetAcc == null || targetAcc.hibernated) {
+            failActiveTextChannelRequest(req.accountId, req.requestId, "ACCOUNT_UNAVAILABLE", "Target Muse account unavailable");
+            return;
+        }
+
+        ProxyHelper.applyForAccount(targetAcc.id, targetAcc.proxy, false, () -> runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+            warmTextChannelAccount(req.accountId, () -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+                final WebView targetWv = webViews != null ? webViews.get(req.accountId) : null;
+                if (targetWv == null) {
+                    failActiveTextChannelRequest(req.accountId, req.requestId, "WEBVIEW_UNAVAILABLE", "Cannot initialize Muse WebView");
+                    return;
+                }
+                targetWv.onResume();
+
+                final Runnable sendNow = () -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+                    WebView liveWv = webViews != null ? webViews.get(req.accountId) : null;
+                    if (liveWv == null) {
+                        failActiveTextChannelRequest(req.accountId, req.requestId, "WEBVIEW_UNAVAILABLE", "Muse WebView evicted");
+                        return;
+                    }
+                    liveWv.onResume();
+                    liveWv.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
+                    liveWv.evaluateJavascript(MuseFuelHelper.buildFuelSendCall(
+                            req.requestId, req.prompt, req.stopMarker, req.sideChatOnly), null);
+                };
+
+                final Runnable navigateToFreshSideChat = () -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+                    WebView navWv = webViews != null ? webViews.get(req.accountId) : null;
+                    if (navWv == null) {
+                        failActiveTextChannelRequest(req.accountId, req.requestId, "WEBVIEW_UNAVAILABLE", "Muse WebView evicted");
+                        return;
+                    }
+                    final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean(false);
+                    Runnable onceSend = () -> {
+                        if (fired.compareAndSet(false, true)) sendNow.run();
+                    };
+                    List<Runnable> cbs = pendingNetReadyCallbacks.get(req.accountId);
+                    if (cbs == null) {
+                        cbs = new ArrayList<>();
+                        pendingNetReadyCallbacks.put(req.accountId, cbs);
+                    }
+                    cbs.add(onceSend);
+                    appendFuelLog("tc open side-chat req=" + req.requestId + " acc=" + req.accountId);
+                    navWv.loadUrl(MuseTextChannelRouter.SIDE_CHAT_NEW_URL);
+                    mainHandler.postDelayed(onceSend, 4500L);
+                };
+
+                String curUrl = targetWv.getUrl();
+                boolean onSideChat = MuseTextChannelRouter.isSideChatUrl(curUrl);
+                boolean onNewDraft = MuseTextChannelRouter.isNewSideChatDraftUrl(curUrl);
+                boolean mustOpenFreshSideChat = req.newChat || (req.sideChatOnly && !onSideChat);
+
+                if (mustOpenFreshSideChat) {
+                    if (onNewDraft) {
+                        targetWv.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
+                        targetWv.evaluateJavascript(MuseFuelHelper.buildFuelNewSideChatCall(), res -> {
+                            if (!textChannelRouter.isActiveRequest(req.accountId, req.requestId)) return;
+                            if ("\"stay\"".equals(res)) {
+                                sendNow.run();
+                            } else {
+                                final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean(false);
+                                Runnable onceSend = () -> {
+                                    if (fired.compareAndSet(false, true)) sendNow.run();
+                                };
+                                List<Runnable> cbs = pendingNetReadyCallbacks.get(req.accountId);
+                                if (cbs == null) {
+                                    cbs = new ArrayList<>();
+                                    pendingNetReadyCallbacks.put(req.accountId, cbs);
+                                }
+                                cbs.add(onceSend);
+                                mainHandler.postDelayed(onceSend, 4200L);
+                            }
+                        });
+                    } else {
+                        navigateToFreshSideChat.run();
+                    }
+                } else {
+                    sendNow.run();
+                }
+            });
+        }));
+    }
+
+    private void failActiveTextChannelRequest(long accountId, String requestId, String code, String message) {
+        MuseTextChannelRouter.CompleteResult comp = textChannelRouter.complete(accountId, requestId);
+        TextChannelCallback cb = textChannelCallbacks.remove(requestId);
+        if (cb != null) {
+            cb.onError(requestId, accountId, code, message);
+        }
+        if (comp.nextToStart != null) {
+            dispatchTextChannelRequest(comp.nextToStart);
+        }
+    }
+
+    /** 按 requestId 取消单条纯文字通道请求。 */
+    public void cancelTextChannelRequest(String requestId) {
+        runOnUiThread(() -> {
+            MuseTextChannelRouter.CancelResult res = textChannelRouter.cancelRequest(requestId);
+            if (res.cancelled == null) return;
+            if (res.wasActive) {
+                stopFuelScriptOnAccount(res.cancelled.accountId);
+            }
+            TextChannelCallback cb = textChannelCallbacks.remove(res.cancelled.requestId);
+            if (cb != null) {
+                cb.onError(res.cancelled.requestId, res.cancelled.accountId, "CANCELLED", "Cancelled");
+            }
+            if (res.nextToStart != null) {
+                dispatchTextChannelRequest(res.nextToStart);
+            }
+        });
+    }
+
+    /** 取消指定账号上的全部纯文字通道请求。 */
+    public void cancelTextChannelAccount(long accountId) {
+        runOnUiThread(() -> {
+            MuseTextChannelRouter.BulkCancelResult res = textChannelRouter.cancelAccount(accountId);
+            for (Long stoppedId : res.stoppedActiveAccounts) {
+                stopFuelScriptOnAccount(stoppedId);
+            }
+            for (MuseTextChannelRouter.Request r : res.cancelledRequests) {
+                TextChannelCallback cb = textChannelCallbacks.remove(r.requestId);
+                if (cb != null) {
+                    cb.onError(r.requestId, r.accountId, "CANCELLED", "Cancelled");
+                }
+            }
+        });
+    }
+
+    /** 取消某归属方（如已关闭插件）的全部请求并释放其账号保活锁。 */
+    public void releaseTextChannelOwner(String ownerTag) {
+        runOnUiThread(() -> {
+            MuseTextChannelRouter.BulkCancelResult res = textChannelRouter.cancelOwner(ownerTag);
+            for (Long stoppedId : res.stoppedActiveAccounts) {
+                stopFuelScriptOnAccount(stoppedId);
+            }
+            for (MuseTextChannelRouter.Request r : res.cancelledRequests) {
+                TextChannelCallback cb = textChannelCallbacks.remove(r.requestId);
+                if (cb != null) {
+                    cb.onError(r.requestId, r.accountId, "CANCELLED", "Owner released");
+                }
+            }
+            for (MuseTextChannelRouter.Request next : res.nextToStart) {
+                dispatchTextChannelRequest(next);
+            }
+        });
+    }
+
+    private void stopFuelScriptOnAccount(long accountId) {
+        if (accountId <= 0L || webViews == null) return;
+        WebView wv = webViews.get(accountId);
+        if (wv != null) {
+            try {
+                wv.evaluateJavascript(MuseFuelHelper.buildFuelStopScript(), null);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void enterTextChannelPeekMode(long accountId) {
+        if (activePlugin == null || pluginOverlay == null) return;
+        Account acc = store != null ? store.findById(accountId) : null;
+        if (acc == null || acc.hibernated) {
+            enterPluginPeekMode();
+            return;
+        }
+        pluginPeekingMuse = true;
+        if (store != null && acc.id != store.getCurrentId()) {
+            switchTo(acc.id, false);
+        }
+        pluginOverlay.setVisibility(View.GONE);
+        if (btnReturnToPlugin != null) btnReturnToPlugin.setVisibility(View.VISIBLE);
+    }
+
     private void emitFuelErrorToPlugin(String requestId, String code, String message) {
+        emitFuelErrorToPlugin(requestId, -1L, code, message);
+    }
+
+    private void emitFuelErrorToPlugin(String requestId, long accountId, String code, String message) {
         try {
             JSONObject o = new JSONObject();
             o.put("event", "fuelError");
             o.put("requestId", requestId != null ? requestId : "");
+            if (accountId > 0L) o.put("accountId", accountId);
             o.put("code", code != null ? code : "FUEL_ERROR");
             o.put("message", message != null ? message : "");
             dispatchToPluginWebView(o);
@@ -7399,13 +8157,50 @@ public class MainActivity extends AppCompatActivity {
         public void onFuelEvent(String rawJson) {
             if (rawJson == null || rawJson.isEmpty()) return;
             runOnUiThread(() -> {
-                if (activePlugin == null || activePluginWebView == null || accountId != activeFuelAccountId) {
-                    return;
-                }
                 try {
                     JSONObject msg = new JSONObject(rawJson);
                     String type = msg.optString("type", "");
                     String reqId = msg.optString("requestId", "");
+
+                    // 1. 优先路由至内部纯文字快速通道（支持多账号并发 + 同账号 FIFO 队列 + 内部模块直接复用）
+                    if (textChannelRouter.isActiveRequest(accountId, reqId)) {
+                        TextChannelCallback cb = textChannelCallbacks.get(reqId);
+                        if ("sent".equals(type)) {
+                            appendFuelLog("tc sent ok req=" + reqId + " acc=" + accountId);
+                            if (cb != null) cb.onSent(reqId, accountId);
+                            return;
+                        }
+                        if ("delta".equals(type)) {
+                            if (cb != null) cb.onDelta(reqId, accountId, msg.optString("text", ""));
+                            return;
+                        }
+                        if ("done".equals(type)) {
+                            String text = msg.optString("text", "");
+                            long dur = msg.optLong("durationMs", 0L);
+                            boolean truncated = msg.optBoolean("truncated", false);
+                            appendFuelLog("tc done req=" + reqId + " acc=" + accountId + " chars=" + text.length() + " ms=" + dur);
+                            MuseTextChannelRouter.CompleteResult comp = textChannelRouter.complete(accountId, reqId);
+                            TextChannelCallback doneCb = textChannelCallbacks.remove(reqId);
+                            if (doneCb != null) doneCb.onDone(reqId, accountId, text, dur, truncated);
+                            if (comp.nextToStart != null) dispatchTextChannelRequest(comp.nextToStart);
+                            return;
+                        }
+                        if ("error".equals(type)) {
+                            String code = msg.optString("code", "FUEL_ERROR");
+                            String errMsg = msg.optString("message", "");
+                            String debug = msg.optString("debug", "");
+                            appendFuelLog("tc err req=" + reqId + " acc=" + accountId + " code=" + code + " " + errMsg
+                                    + (debug.isEmpty() ? "" : " | " + debug));
+                            failActiveTextChannelRequest(accountId, reqId, code, errMsg);
+                            return;
+                        }
+                        return;
+                    }
+
+                    // 2. 兼容既有单账号插件燃料通道（bridgeVersion 1 旧接口零破坏）
+                    if (activePlugin == null || activePluginWebView == null || accountId != activeFuelAccountId) {
+                        return;
+                    }
                     if (!reqId.equals(activeFuelRequestId)) return;
 
                     if ("sent".equals(type)) {
@@ -7416,6 +8211,7 @@ public class MainActivity extends AppCompatActivity {
                         JSONObject out = new JSONObject();
                         out.put("event", "fuelDelta");
                         out.put("requestId", reqId);
+                        out.put("accountId", accountId);
                         out.put("text", msg.optString("text", ""));
                         dispatchToPluginWebView(out);
                         return;
@@ -7428,6 +8224,7 @@ public class MainActivity extends AppCompatActivity {
                         JSONObject out = new JSONObject();
                         out.put("event", "fuelDone");
                         out.put("requestId", reqId);
+                        out.put("accountId", accountId);
                         out.put("text", text);
                         out.put("fuelMode", "live");
                         out.put("durationMs", dur);
@@ -7442,7 +8239,7 @@ public class MainActivity extends AppCompatActivity {
                         String debug = msg.optString("debug", "");
                         appendFuelLog("err req=" + reqId + " code=" + code + " " + errMsg
                                 + (debug.isEmpty() ? "" : " | " + debug));
-                        emitFuelErrorToPlugin(reqId, code, errMsg);
+                        emitFuelErrorToPlugin(reqId, accountId, code, errMsg);
                     }
                 } catch (Exception e) {
                     appendFuelLog("parse err: " + e.getMessage());
@@ -7512,6 +8309,148 @@ public class MainActivity extends AppCompatActivity {
             runOnUiThread(() -> {
                 if (!isCurrent()) return;
                 handlePluginCancelTurn();
+            });
+        }
+
+        private boolean canAccessAccount(long targetAccountId) {
+            if (!isCurrent() || targetAccountId <= 0L) return false;
+            if (activePlugin.manifest.hasPermission("muse.fuel.multi")) return true;
+            Account def = resolvePluginFuelAccount();
+            return def != null && def.id == targetAccountId && activePlugin.manifest.hasPermission("muse.fuel");
+        }
+
+        @JavascriptInterface
+        public String listTextChannelAccountsJson() {
+            if (!isCurrent()) return "[]";
+            long curId = store != null ? store.getCurrentId() : -1L;
+            Account def = resolvePluginFuelAccount();
+            long defId = def != null ? def.id : -1L;
+            if (activePlugin.manifest.hasPermission("muse.fuel.multi")) {
+                return MuseFuelHelper.buildTextChannelAccountsJson(listTextChannelAccounts(), curId, defId);
+            }
+            if (def != null && !def.hibernated && activePlugin.manifest.hasPermission("muse.fuel")) {
+                return MuseFuelHelper.buildTextChannelAccountsJson(Collections.singletonList(def), curId, defId);
+            }
+            return "[]";
+        }
+
+        @JavascriptInterface
+        public String warmUpTextChannel(String accountIdsJson) {
+            JSONObject res = new JSONObject();
+            try {
+                if (!isCurrent()) {
+                    res.put("ok", false);
+                    res.put("count", 0);
+                    return res.toString();
+                }
+                List<Long> allowed = new ArrayList<>();
+                if (accountIdsJson != null && !accountIdsJson.trim().isEmpty()) {
+                    JSONArray arr = new JSONArray(accountIdsJson);
+                    for (int i = 0; i < arr.length(); i++) {
+                        long id = arr.optLong(i, -1L);
+                        if (id > 0L && canAccessAccount(id) && !allowed.contains(id)) {
+                            allowed.add(id);
+                        }
+                    }
+                }
+                pinTextChannelAccounts(pluginTextChannelOwner(pluginId), allowed);
+                res.put("ok", true);
+                res.put("count", allowed.size());
+            } catch (Exception ignored) {
+                try {
+                    res.put("ok", false);
+                    res.put("count", 0);
+                } catch (Exception ignored2) {
+                }
+            }
+            return res.toString();
+        }
+
+        @JavascriptInterface
+        public void sendTurnToAccount(String requestId, long accountId, String prompt, boolean newChat, String stopMarker) {
+            runOnUiThread(() -> {
+                if (!isCurrent()) return;
+                if (!canAccessAccount(accountId)) {
+                    emitFuelErrorToPlugin(requestId, accountId, "PERMISSION_DENIED", "Plugin lacks muse.fuel.multi permission for target account");
+                    return;
+                }
+                sendTextChannelTurn(requestId, accountId, prompt, newChat, stopMarker,
+                        pluginTextChannelOwner(pluginId), new TextChannelCallback() {
+                            @Override
+                            public void onDelta(String reqId, long accId, String text) {
+                                if (!isCurrent()) return;
+                                try {
+                                    JSONObject out = new JSONObject();
+                                    out.put("event", "fuelDelta");
+                                    out.put("requestId", reqId);
+                                    out.put("accountId", accId);
+                                    out.put("text", text != null ? text : "");
+                                    dispatchToPluginWebView(out);
+                                } catch (Exception ignored) {
+                                }
+                            }
+
+                            @Override
+                            public void onDone(String reqId, long accId, String text, long durationMs, boolean truncated) {
+                                if (!isCurrent()) return;
+                                try {
+                                    JSONObject out = new JSONObject();
+                                    out.put("event", "fuelDone");
+                                    out.put("requestId", reqId);
+                                    out.put("accountId", accId);
+                                    out.put("text", text != null ? text : "");
+                                    out.put("fuelMode", "direct");
+                                    out.put("durationMs", durationMs);
+                                    out.put("truncated", truncated);
+                                    dispatchToPluginWebView(out);
+                                } catch (Exception ignored) {
+                                }
+                            }
+
+                            @Override
+                            public void onError(String reqId, long accId, String code, String message) {
+                                if (!isCurrent()) return;
+                                emitFuelErrorToPlugin(reqId, accId, code, message);
+                            }
+                        });
+            });
+        }
+
+        @JavascriptInterface
+        public void cancelTextChannelRequest(String requestId) {
+            runOnUiThread(() -> {
+                if (!isCurrent()) return;
+                MuseTextChannelRouter.Request target = textChannelRouter.findRequest(requestId);
+                if (target != null && pluginTextChannelOwner(pluginId).equals(target.ownerTag)) {
+                    MainActivity.this.cancelTextChannelRequest(requestId);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void cancelTextChannelAccount(long accountId) {
+            runOnUiThread(() -> {
+                if (!isCurrent() || !canAccessAccount(accountId)) return;
+                MuseTextChannelRouter.Request active = textChannelRouter.getActiveRequest(accountId);
+                if (active != null && pluginTextChannelOwner(pluginId).equals(active.ownerTag)) {
+                    MainActivity.this.cancelTextChannelRequest(active.requestId);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void releaseTextChannel() {
+            runOnUiThread(() -> {
+                if (!isCurrent()) return;
+                releaseTextChannelOwner(pluginTextChannelOwner(pluginId));
+            });
+        }
+
+        @JavascriptInterface
+        public void peekAccountChat(long accountId) {
+            runOnUiThread(() -> {
+                if (!isCurrent() || !canAccessAccount(accountId)) return;
+                enterTextChannelPeekMode(accountId);
             });
         }
 
