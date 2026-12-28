@@ -1249,6 +1249,16 @@ public class MainActivity extends AppCompatActivity {
         if (gsBtnLangZh != null) gsBtnLangZh.setOnClickListener(langClick);
         if (gsBtnLangEn != null) gsBtnLangEn.setOnClickListener(langClick);
 
+        androidx.appcompat.widget.SwitchCompat blockWebRtc = content.findViewById(R.id.gsBlockWebRtc);
+        blockWebRtc.setChecked(store.isWebRtcBlocked());
+        blockWebRtc.setOnCheckedChangeListener((button, blocked) -> {
+            if (blocked == store.isWebRtcBlocked()) return;
+            store.setWebRtcBlocked(blocked);
+            // 已加载的文档可能保留原构造器或活动连接。重建全部页面，保留账号 Profile。
+            dialog.dismiss();
+            recreate();
+        });
+
         // 启动时自动加载账号（Issue #6）
         TextView gsAutoLoadSub = content.findViewById(R.id.gsAutoLoadSub);
         TextView gsBtnAutoLoad = content.findViewById(R.id.gsBtnAutoLoad);
@@ -2694,6 +2704,12 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
+        if (!WebRtcPolicy.install(wv, store.isWebRtcBlocked())) {
+            wv.destroy();
+            toast(getString(R.string.gs_webrtc_unavailable));
+            return null;
+        }
+
         // 允许第三方 Cookie（muse.ai 空间 iframe 托管在 *.metaaiusercontent.com，默认禁用三方 Cookie 会导致空间打不开）
         try {
             CookieManager cm = getCookieManagerForAccount(a.id);
@@ -2739,6 +2755,11 @@ public class MainActivity extends AppCompatActivity {
                 child.destroy();
                 return false;
             }
+        }
+        if (!WebRtcPolicy.install(child, store.isWebRtcBlocked())) {
+            child.destroy();
+            toast(getString(R.string.gs_webrtc_unavailable));
+            return false;
         }
         transientPopups.add(child);
         final boolean[] routed = {false};
@@ -7544,6 +7565,13 @@ public class MainActivity extends AppCompatActivity {
                 WebViewCompat.setProfile(wv, PLUGIN_SANDBOX_PROFILE);
             } catch (Exception ignored) {
             }
+        }
+
+        if (!WebRtcPolicy.install(wv, store.isWebRtcBlocked())) {
+            wv.destroy();
+            closeActivePlugin();
+            toast(getString(R.string.gs_webrtc_unavailable));
+            return;
         }
 
         wv.addJavascriptInterface(new PluginHostNativeBridge(plugin.manifest.id), "__MuseHostNative");

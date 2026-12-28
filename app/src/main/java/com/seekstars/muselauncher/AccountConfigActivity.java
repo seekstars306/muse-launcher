@@ -535,6 +535,10 @@ public class AccountConfigActivity extends AppCompatActivity {
 
         testWebView = new WebView(this);
         testWebView.getSettings().setJavaScriptEnabled(true);
+        if (!WebRtcPolicy.install(testWebView, store.isWebRtcBlocked())) {
+            finishTest(false, getString(R.string.gs_webrtc_unavailable), 0);
+            return;
+        }
         testWebView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView v, String url) {
@@ -680,7 +684,7 @@ public class AccountConfigActivity extends AppCompatActivity {
     private void finishTest(boolean ok, String err, long ms) {
         if (!testing) return;
         testing = false;
-        handler.removeCallbacks(timeoutRunnable);
+        if (timeoutRunnable != null) handler.removeCallbacks(timeoutRunnable);
         if (testWebView != null) {
             testWebView.destroy();
             testWebView = null;

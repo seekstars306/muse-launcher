@@ -190,6 +190,34 @@
                 </LinearLayout>
             </LinearLayout>
 
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="10dp"
+                android:background="@drawable/bg_card"
+                android:orientation="vertical"
+                android:paddingHorizontal="12dp"
+                android:paddingBottom="10dp">
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/gsBlockWebRtc"
+                    android:theme="@style/Theme.MuseLauncher"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="@string/gs_webrtc_title"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/gs_webrtc_hint"
+                    android:textColor="@color/text_muted"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
             <!-- 启动自动加载账号 -->
             <LinearLayout
                 android:id="@+id/gsCardAutoLoad"

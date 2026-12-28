@@ -185,6 +185,9 @@
     <string name="gs_auto_approve_confirm_title">Enable Auto-Approve Assistant</string>
     <string name="gs_auto_approve_confirm_msg">About to enable L%1$d · %2$s.\n\nThe app will automatically click \"Always Allow / Allow / Review\" buttons on muse.ai (Deny and history items are never clicked). You can lower or turn it off anytime in Global Settings.</string>
     <string name="gs_auto_approve_confirm_ok">Enable</string>
+    <string name="gs_webrtc_title">Disable WebRTC</string>
+    <string name="gs_webrtc_hint">Applies to all accounts. Reduces the risk of exposing your IP address but may prevent live calls. Changing this setting reloads pages. Save drafts first.</string>
+    <string name="gs_webrtc_unavailable">Page blocked because WebRTC could not be disabled. Update System WebView or turn off Disable WebRTC in Global Settings.</string>
     <string name="gs_task_board_title">Task Board (Cross-Account)</string>
     <string name="gs_task_board_sub_on">On · Aggregates running / needs-review / completed chats across accounts (tap a card to jump and dismiss)</string>
     <string name="gs_task_board_sub_off">Off · Task probe script disabled; sidebar entry hidden</string>

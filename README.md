@@ -57,7 +57,8 @@ Muse Launcher 用 AndroidX WebView 的 **Multi-Profile** 能力，给每个账�
 | 📌 桌面快捷方式 | 每个账号可在桌面创建独立快捷方式，**按侧栏命名显示账号头像图标**，点击直达该账号并自动全屏 |
 | 🌗 日夜模式联动 | 侧栏与抽屉一键切换日间 / 夜间模式，**原生界面与 muse.ai 网页实时同步**并持久化 |
 | ↩️ 外部页一键回 Muse | 在聊天中点外链跳转到非 muse.ai 网页时，自动浮出可拖动「返回 Muse」按钮，一键回到原对话 |
-| 🎙️ 语音通话权限直通 | 应用获得系统麦克风权限后直接放行 muse.ai 语音通话，不再受浏览器站点权限拦截 |
+| 🌐 禁用 WebRTC | 全局设置中默认开启，适用于所有账号。切换会重新加载页面，请先保存草稿。网页层拦截可降低真实 IP 暴露风险，无法保证所有网络流量都走代理。 |
+| 🎙️ 语音通话 | 使用依赖 WebRTC 的通话前，请在全局设置中关闭「禁用 WebRTC」并允许麦克风权限。 |
 | ⛶ 全屏沉浸与视频全屏 | 隐藏侧栏全屏浏览（左缘右滑或返回键唤回），并支持网页视频真全屏播放 |
 | ⬇️ 媒体下载与自定义目录 | 支持 `blob:` / `data:` / `http(s):` 流式分块下载；默认自动归档到相册（`Pictures/Muse`、`Movies/Muse`）或 `Download/Muse`，支持自定义下载目录、实时进度/取消悬浮卡及长按图片保存 |
 | 🔄 应用内一键在线更新 | 直接对接 GitHub Releases（自动复用账号代理），24 小时静默检查或手动检查，支持应用内流式下载、`.sha256` 完整性校验与自动拉起安装 |
@@ -162,6 +163,7 @@ adb shell am start -n com.seekstars.muselauncher/.MainActivity \
 | 🌗 Dark / Light Theme Sync | One-tap toggle synced in real time with `muse.ai` web pages |
 | ⚙️ Unified Global Settings | Centralized settings for theme, language, 4-level Auto-Approve Assistant (L0–L3), optional cross-account Task Board, download folder, and in-app GitHub Releases updater |
 | ⬇️ Media Downloads & Floating Return | Streamed downloads (`blob:` / `data:` / `http(s):`) to Gallery or custom folder, long-press image save, and floating "Back to Muse" button on external links |
+| 🌐 Disable WebRTC | On by default for all accounts. Save drafts before toggling it in Global Settings because pages reload. Turn it off for WebRTC calls. Page-level blocking can reduce IP exposure but cannot enforce proxy routing. |
 | ⚡ Low Resource Footprint | Memory-aware WebView LRU cap, 3-minute idle eviction, JS timer pause when idle (protecting voice calls & downloads), and R8-shrunk APK (~1.9 MB) |
 
 ### 📦 Installation

@@ -14,6 +14,23 @@ import java.util.Map;
 /** M3：AccountsStore 备份/自愈/通知逻辑（HashMap 假 KV，纯 JVM 测试） */
 public class AccountsStoreTest {
 
+    @Test public void webRtcBlockedByDefaultAndChoiceSurvivesAccountChangesAndRestart() {
+        FakeKv prefs = new FakeKv();
+        AccountsStore initial = new AccountsStore(prefs);
+        assertTrue(initial.isWebRtcBlocked());
+        Account first = initial.addDefault();
+        Account second = initial.addDefault();
+        AccountsStore upgraded = new AccountsStore(prefs);
+        assertTrue(upgraded.isWebRtcBlocked());
+        upgraded.setCurrent(first.id);
+        upgraded.setWebRtcBlocked(false);
+        upgraded.setCurrent(second.id);
+        AccountsStore restarted = new AccountsStore(prefs);
+        assertFalse(restarted.isWebRtcBlocked());
+        restarted.setWebRtcBlocked(true);
+        assertTrue(new AccountsStore(prefs).isWebRtcBlocked());
+    }
+
     /** 最小 HashMap 键值实现：putAll 覆盖写，模拟 SharedPreferences */
     static class FakeKv implements KeyValueStore {
         final Map<String, Object> m = new HashMap<>();

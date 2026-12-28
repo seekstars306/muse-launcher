@@ -18,6 +18,7 @@ import java.util.Map;
  */
 public class AccountsStore {
     private static final String PREFS = "accounts";
+    private static final String KEY_WEBRTC_BLOCKED = "webrtc_blocked";
     private static final String KEY_FULLSCREEN = "fullscreen";
     private static final String KEY_THEME = "theme_mode";
     private static final String KEY_DOWNLOAD_TREE_URI = "download_tree_uri";
@@ -337,6 +338,14 @@ public class AccountsStore {
         currentId = id;
         // M4: 只写 currentId 独立键，不再全量序列化账号列表（账号多时切换零开销）
         prefs.putLong("currentId", id);
+    }
+
+    public boolean isWebRtcBlocked() {
+        return prefs.getBoolean(KEY_WEBRTC_BLOCKED, true);
+    }
+
+    public void setWebRtcBlocked(boolean blocked) {
+        prefs.putBoolean(KEY_WEBRTC_BLOCKED, blocked);
     }
 
     public boolean isFullscreen() {
