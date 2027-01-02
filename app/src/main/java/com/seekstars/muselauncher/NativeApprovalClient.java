@@ -43,6 +43,8 @@ final class NativeApprovalClient {
     private static final long IDLE_MS = 120_000;
     private static final long SPACING_MS = 250;
     private static final int MAX_IN_FLIGHT = 3;
+    private static final int MAX_FAILED_DECIDE_RETRIES = 3;
+    private static final long FAILED_DECIDE_RETRY_BASE_MS = 60_000L;
     private final LongSupplier clock;
     private final Consumer<Runnable> post;
     private final LongPredicate mayPoll;
@@ -52,9 +54,21 @@ final class NativeApprovalClient {
     private final Set<Long> authorizationRequired = new LinkedHashSet<>();
     private Runnable wakeup;
     private BooleanSupplier extendedPolicy = () -> false;
+    private LongPredicate peerPolicy = id -> false;
     private long nextStart;
 
-    private record Claims(String target, Set<String> ids) {}
+    private static final class Claims {
+        final String target;
+        final Set<String> ids;
+        final Map<String, Integer> failedAttempts = new HashMap<>();
+        final Map<String, Long> retryAfterMs = new HashMap<>();
+
+        Claims(String target, Set<String> ids) {
+            this.target = target;
+            this.ids = ids;
+        }
+    }
+
     private static final class Owner {
         final long id;
         final String target;
@@ -71,6 +85,7 @@ final class NativeApprovalClient {
         long recentUntil;
         long idleSince;
         boolean scheduled;
+        String inFlightWriteId;
 
         Owner(long id, Grant grant, String target) {
             this.id = id;
@@ -92,6 +107,11 @@ final class NativeApprovalClient {
     /** Controls whether non-financial, non-interactive extended actions are eligible for allow_once. */
     void setExtendedPolicy(BooleanSupplier extendedPolicy) {
         this.extendedPolicy = extendedPolicy != null ? extendedPolicy : () -> false;
+    }
+
+    /** Controls which accounts belong to an enabled network pool and may auto-approve peer/sharing rules. */
+    void setPeerPolicy(LongPredicate peerPolicy) {
+        this.peerPolicy = peerPolicy != null ? peerPolicy : id -> false;
     }
 
     private void changed() {
@@ -199,9 +219,15 @@ final class NativeApprovalClient {
                 attempted.add(key);
             }
             // Reopening a page is not confirmation that an uncertain write failed.
+            // Preserve failed-write retry cooldowns when handing back on the same target.
             Claims held = claims.get(id);
-            if (held != null && held.target.equals(owner.target)) attempted.addAll(held.ids);
-            claims.put(id, new Claims(owner.target, attempted));
+            Claims merged = new Claims(owner.target, attempted);
+            if (held != null && held.target.equals(owner.target)) {
+                attempted.addAll(held.ids);
+                merged.failedAttempts.putAll(held.failedAttempts);
+                merged.retryAfterMs.putAll(held.retryAfterMs);
+            }
+            claims.put(id, merged);
             owner.detached = true;
             owner.idleSince = clock.getAsLong();
             owner.recentUntil = 0;
@@ -260,7 +286,36 @@ final class NativeApprovalClient {
         if (any) changed();
     }
 
+    /** Clears bounded failed-decision cooldowns so previously stranded pending cards can retry cleanly. */
+    void resetFailedRetries() {
+        for (Claims c : claims.values()) {
+            if (!c.failedAttempts.isEmpty()) {
+                c.ids.removeAll(c.failedAttempts.keySet());
+                c.failedAttempts.clear();
+                c.retryAfterMs.clear();
+            }
+        }
+    }
+
+    private void recordFailedWrite(long accountId, String approvalId) {
+        if (approvalId == null) return;
+        Claims c = claims.get(accountId);
+        if (c == null) return;
+        int attempts = c.failedAttempts.getOrDefault(approvalId, 0) + 1;
+        c.failedAttempts.put(approvalId, attempts);
+        if (attempts <= MAX_FAILED_DECIDE_RETRIES) {
+            long delay = FAILED_DECIDE_RETRY_BASE_MS << Math.min(2, attempts - 1);
+            c.retryAfterMs.put(approvalId, clock.getAsLong() + delay);
+        } else {
+            c.retryAfterMs.remove(approvalId);
+        }
+    }
+
     private void disconnect(Owner owner, boolean backoff) {
+        if (backoff && owner.inFlightWriteId != null) {
+            recordFailedWrite(owner.id, owner.inFlightWriteId);
+        }
+        owner.inFlightWriteId = null;
         Channel old = owner.channel;
         owner.channel = null;
         owner.generation++;
@@ -395,28 +450,47 @@ final class NativeApprovalClient {
                 owner.idleSince = owner.lastRead;
                 owner.recentUntil = owner.lastRead + 60_000;
             }
-            Set<String> held = claims.get(owner.id).ids;
+            Claims accountClaims = claims.get(owner.id);
+            Set<String> held = accountClaims.ids;
             held.retainAll(pending.keySet());
+            accountClaims.failedAttempts.keySet().retainAll(pending.keySet());
+            accountClaims.retryAfterMs.keySet().retainAll(pending.keySet());
+            long now = owner.lastRead;
+            // Release bounded failed writes once cooldown expires and a fresh read confirms the ID is still pending.
+            for (var retryEntry : new ArrayList<>(accountClaims.retryAfterMs.entrySet())) {
+                if (now >= retryEntry.getValue()) {
+                    held.remove(retryEntry.getKey());
+                    accountClaims.retryAfterMs.remove(retryEntry.getKey());
+                }
+            }
             // One write per complete read; a later tick must confirm what is still pending.
             boolean extended = extendedPolicy.getAsBoolean();
+            boolean allowPeer = peerPolicy.test(owner.id);
             for (var row : pending.entrySet()) {
                 if (held.contains(row.getKey())) continue;
-                JSONObject payload = NativeApprovalPolicy.decision(row.getValue(), extended);
+                JSONObject payload = NativeApprovalPolicy.decision(row.getValue(), extended, allowPeer);
                 if (payload == null) {
                     MuseL3Log.i("client-skip acct=" + owner.id + " id=" + MuseL3Log.shortHash(row.getKey())
                             + " type=" + row.getValue().optString("approval_type", "?"));
                     continue;
                 }
-                held.add(row.getKey());
-                final String idHash = MuseL3Log.shortHash(row.getKey());
-                MuseL3Log.i("client-decide acct=" + owner.id + " id=" + idHash + " decision=allow_once");
+                final String rowId = row.getKey();
+                held.add(rowId);
+                owner.inFlightWriteId = rowId;
+                final String idHash = MuseL3Log.shortHash(rowId);
+                MuseL3Log.i("client-decide acct=" + owner.id + " id=" + idHash
+                        + " decision=" + payload.optString("decision", "?"));
                 request(owner, "egress.approval.decide", payload, result -> {
+                    owner.inFlightWriteId = null;
                     if (!Boolean.TRUE.equals(result.opt("ok")) || !result.isNull("error")
                             || Boolean.FALSE.equals(result.opt("success"))) {
                         MuseL3Log.w("client-decide-fail acct=" + owner.id + " id=" + idHash);
+                        recordFailedWrite(owner.id, rowId);
                         disconnect(owner, true);
                     } else {
                         MuseL3Log.i("client-decide-ok acct=" + owner.id + " id=" + idHash);
+                        accountClaims.failedAttempts.remove(rowId);
+                        accountClaims.retryAfterMs.remove(rowId);
                         owner.failures = 0;
                     }
                 });

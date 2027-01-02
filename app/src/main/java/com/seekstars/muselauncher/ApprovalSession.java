@@ -18,11 +18,13 @@ final class ApprovalSession {
     BackgroundApprovalService host;
     Runnable uiObserver;
     LongPredicate networkPoolRequired;
+    LongPredicate networkPoolMember;
     boolean offline;
 
     ApprovalSession(AccountsStore store) {
         this.store = store;
         approvals.setExtendedPolicy(() -> this.store != null && this.store.isAutoApproveExtendedEnabled());
+        approvals.setPeerPolicy(this::isNetworkPoolMember);
         // A process restart is not consent to silently fall back to a page writer.
         if (store.getAutoApproveLevel() == AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
             for (Account account : store.all()) {
@@ -58,6 +60,10 @@ final class ApprovalSession {
 
     boolean isNetworkPoolProtected(long id) {
         return networkPoolRequired != null && networkPoolRequired.test(id);
+    }
+
+    boolean isNetworkPoolMember(long id) {
+        return networkPoolMember != null && networkPoolMember.test(id);
     }
 
     void notifyChanged() {

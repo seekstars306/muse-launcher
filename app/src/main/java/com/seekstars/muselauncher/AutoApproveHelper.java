@@ -9,7 +9,7 @@ package com.seekstars.muselauncher;
  */
 public final class AutoApproveHelper {
 
-    public static final String SCRIPT_VERSION = "3.7-launcher";
+    public static final String SCRIPT_VERSION = "3.8-launcher";
 
     public static final int LEVEL_OFF = 0;
     public static final int LEVEL_FOREGROUND = 1;
@@ -208,12 +208,18 @@ public final class AutoApproveHelper {
                 if (claims.size) claimsByTarget.set(target, claims);
               }
 
+              function isPendingStatus(st) {
+                return st === 'pending' || st === 'awaiting_approval' || st === 'awaiting_review' ||
+                  st === 'pending_review' || st === 'open';
+              }
+
               function pendingQueue(reply) {
                 if (!reply || reply.error || reply.ok === false) return null;
                 var box = (reply.result && typeof reply.result === 'object' && !Array.isArray(reply.result)) ? reply.result : reply;
                 if (box.error || box.ok === false) return null;
                 var fields = ['pending_approvals', 'pending', 'approvals', 'items'];
                 var present = fields.filter(function (key) { return key in box; });
+                var aliasById = null;
                 if (oneTimeSites) {
                   var validAliasPair = false;
                   if (present.length === 2 && ('pending_approvals' in box) && ('pending' in box) &&
@@ -228,16 +234,19 @@ public final class AutoApproveHelper {
                       counts.set(k1, (counts.get(k1) || 0) + 1);
                     }
                     if (okIds) {
+                      aliasById = new Map();
                       for (var r2 of box.pending) {
                         var id2 = r2 && approvalId(r2);
                         if (id2 == null) { okIds = false; break; }
                         var k2 = String(id2);
+                        aliasById.set(k2, r2);
                         var rem = (counts.get(k2) || 0) - 1;
                         if (rem < 0) { okIds = false; break; }
                         if (rem === 0) counts.delete(k2); else counts.set(k2, rem);
                       }
                     }
                     validAliasPair = okIds && counts.size === 0;
+                    if (!validAliasPair) aliasById = null;
                   }
                   if (present.length !== 1 && !validAliasPair) return null;
                 }
@@ -252,46 +261,78 @@ public final class AutoApproveHelper {
                       if (!id || seen.has(String(id))) return null;
                       seen.add(String(id));
                       var st = typeof row.status === 'string' ? row.status.toLowerCase() : row.status;
-                      if (!pendingOnly && ['approved', 'denied', 'resolved', 'expired'].includes(st)) continue;
-                      if (!(st === 'pending' || (pendingOnly && st == null)) ||
+                      if (!pendingOnly && ['approved', 'denied', 'resolved', 'expired', 'cancelled', 'canceled'].includes(st)) continue;
+                      if (!(isPendingStatus(st) || (pendingOnly && st == null)) ||
                           row.resolved_at != null || row.decided_at != null || row.decision != null) return null;
                     }
                   }
                   return box[key].filter(function (item) {
                     var st = item && typeof item.status === 'string' ? item.status.toLowerCase() : (item && item.status);
-                    return item && (st === 'pending' || (pendingOnly && st == null)) &&
+                    return item && (isPendingStatus(st) || (pendingOnly && st == null)) &&
                       item.resolved_at == null && item.decided_at == null && !item.decision;
+                  }).map(function (item) {
+                    if (!aliasById) return item;
+                    var alias = aliasById.get(String(approvalId(item)));
+                    if (!alias || alias === item) return item;
+                    var wrapped = Object.assign({}, item);
+                    wrapped.__museAlias = alias;
+                    return wrapped;
                   });
                 }
                 return null;
               }
 
               function approvalId(item) {
-                if (oneTimeSites && ['approval_id', 'approvalId', 'id'].filter(function (key) { return key in item; }).length !== 1) return null;
-                var id = item.approval_id || item.approvalId || item.id;
+                var idKeys = ['approval_id', 'approvalId', 'id'].filter(function (key) { return key in item && item[key] != null; });
+                if (oneTimeSites && idKeys.length > 1) {
+                  var firstVal = String(item[idKeys[0]]);
+                  for (var ik = 1; ik < idKeys.length; ik++) {
+                    if (String(item[idKeys[ik]]) !== firstVal) return null;
+                  }
+                }
+                var id = item.approval_id != null ? item.approval_id : (item.approvalId != null ? item.approvalId : item.id);
                 if (typeof id === 'number') return Number.isSafeInteger(id) && id > 0 ? id : null;
                 return typeof id === 'string' && id.trim() ? id : null;
               }
 
+              function needsUserInput(node) {
+                return !!(node && (node.requires_user_input || node.requiresUserInput ||
+                  node.user_input_required || node.needs_user_input || node.input_required));
+              }
+
+              function mapOptionKind(raw, extended) {
+                if (typeof raw !== 'string') return '';
+                var low = raw.trim().toLowerCase();
+                if (low === 'allow_once' || low === 'allow_session' || low === 'allow_always' || low === 'deny') return low;
+                if (low === 'allow_always_scoped') return 'allow_always';
+                if (extended && (low === 'send_once' || low === 'approve_once' || low === 'once' || low === 'allow' || low === 'approve')) return 'allow_once';
+                return low;
+              }
+
               function hasNestedUnsafe(node, depth, insideProcess, allowTopObservedCmd, extended) {
                 if (node == null) return false;
-                if (depth > 8) return true;
+                if (extended) {
+                  if (depth > 24) return false;
+                } else if (depth > 8) {
+                  return true;
+                }
                 if (typeof node === 'string') {
-                  return extended ? RE_RPC_HARD_UNSAFE.test(node) : false;
+                  return false;
                 }
                 if (typeof node !== 'object') return false;
                 if (Array.isArray(node)) {
                   for (var i = 0; i < node.length; i++) if (hasNestedUnsafe(node[i], depth + 1, insideProcess, allowTopObservedCmd, extended)) return true;
                   return false;
                 }
-                if (node.browser_checkout_approval || node.shopify_checkout_approval || node.stripe_link_checkout_approval ||
-                    node.requires_user_input || node.disabled === true || node.enabled === false ||
-                    node.payment_checkout || node.card_fill || node.oauth_revoke ||
-                    node.editable_message || node.checkout_payload || node.payment_payload) {
-                  return true;
-                }
-                if (!extended) {
-                  if (node.browser_credential_selection || node.credential_selection_required || node.credentialSelectionRequired ||
+                if (needsUserInput(node)) return true;
+                if (extended) {
+                  if (depth === 0 && (node.disabled === true || node.enabled === false)) return true;
+                } else {
+                  if (node.browser_checkout_approval || node.shopify_checkout_approval || node.stripe_link_checkout_approval ||
+                      node.disabled === true || node.enabled === false ||
+                      node.payment_checkout || node.card_fill || node.oauth_revoke ||
+                      node.editable_message || node.checkout_payload || node.payment_payload ||
+                      node.browser_credential_selection || node.credential_selection_required || node.credentialSelectionRequired ||
                       node.requires_vault_preapproval || node.vault_preapproval || node.connector_slug || node.connector ||
                       node.credential_payload || node.vault_payload || node.command_payload || node.fill_envelope) {
                     return true;
@@ -299,6 +340,7 @@ public final class AutoApproveHelper {
                   if (!insideProcess && (node.command || (node.observed_command && !(allowTopObservedCmd && depth === 0)))) return true;
                 }
                 for (var k of Object.keys(node)) {
+                  if (k === '__museAlias') continue;
                   if (depth === 0 && (k === 'decision_options' || k === 'server_presentation')) continue;
                   var nextProc = insideProcess || (depth === 0 && k === 'process');
                   if (hasNestedUnsafe(node[k], depth + 1, nextProc, allowTopObservedCmd, extended)) return true;
@@ -306,14 +348,28 @@ public final class AutoApproveHelper {
                 return false;
               }
 
+              function presentationBlocked(obj) {
+                if (!obj || typeof obj !== 'object') return false;
+                if (obj.enabled === false || obj.disabled === true || needsUserInput(obj)) return true;
+                var sp = obj.server_presentation;
+                if (sp && typeof sp === 'object') {
+                  if (sp.enabled === false || sp.disabled === true || needsUserInput(sp)) return true;
+                }
+                return false;
+              }
+
               function pickDecision(item) {
                 var id = approvalId(item);
+                var alias = item && item.__museAlias && typeof item.__museAlias === 'object' ? item.__museAlias : null;
                 var payloadObj0 = item && item.payload && typeof item.payload === 'object' ? item.payload : null;
                 var isNetPayload = !!(payloadObj0 && String(payloadObj0.approval_type || payloadObj0.type || payloadObj0.kind || '').toLowerCase() === 'network' && payloadObj0.network_payload && typeof payloadObj0.network_payload === 'object');
                 if (!id || hasNestedUnsafe(item, 0, false, isNetPayload, extendedActions)) return null;
+                if (alias && hasNestedUnsafe(alias, 0, false, isNetPayload, extendedActions)) return null;
+                if (presentationBlocked(item) || (alias && presentationBlocked(alias))) return null;
                 var raw;
                 try { raw = JSON.stringify(item); } catch (_) { return null; }
-                var strictUnsafe = hasNestedUnsafe(item, 0, false, isNetPayload, false) || RE_RPC_UNSAFE.test(raw);
+                var strictUnsafe = hasNestedUnsafe(item, 0, false, isNetPayload, false) ||
+                  (alias ? hasNestedUnsafe(alias, 0, false, isNetPayload, false) : false) || RE_RPC_UNSAFE.test(raw);
                 if (!extendedActions && strictUnsafe) return null;
 
                 var topKind = item.approval_type || item.type || item.kind || '';
@@ -337,56 +393,103 @@ public final class AutoApproveHelper {
                   }
                 }
                 var peer = /^(peer_connection|peer_transfer|peer_media|peer_file|incoming_peer|outgoing_peer|contact_file|sharing_rule|sharing_rules)$/.test(kind);
-                if (!kind || kind === 'outgoing_media') {
+                if (!peer && (!oneTimeSites || peersOnly) && (!kind || kind === 'outgoing_media')) {
                   var summary = [item.title, item.summary, item.reason].join(' ');
                   peer = RE_RPC_PEER_SAFE.test(summary) || ((kind === 'outgoing_media' || item.outgoing_media_approval) &&
                     !!(item.peer_id || item.contact_id || /contact|peer|联系人|互联/i.test(summary)));
+                } else if (!peer && (kind === 'outgoing_media' || item.outgoing_media_approval) &&
+                    !!(item.peer_id || item.contact_id)) {
+                  peer = true;
                 }
                 var site = /^(browser_navigation|browser_site_access|browser_access|site_access|website_access|domain_access|url_access|web_access|egress|network_egress|http_egress)$/.test(kind);
-                var extendedEligible = false;
-                if (!peer && !peersOnly && !site && extendedActions) {
-                  if (!(item.peer_id || item.contact_id ||
-                      RE_RPC_HARD_BLOCKED_TYPE.test(String(topKind)) ||
-                      RE_RPC_HARD_BLOCKED_TYPE.test(String(payloadKind)))) {
-                    extendedEligible = true;
-                  }
-                }
+                var extendedEligible = !peer && !peersOnly && !site && extendedActions;
                 if (!peer && (peersOnly || (!site && !extendedEligible))) return null;
 
+                if (item.server_presentation != null && (typeof item.server_presentation !== 'object' || Array.isArray(item.server_presentation))) return null;
+                if (alias && alias.server_presentation != null && (typeof alias.server_presentation !== 'object' || Array.isArray(alias.server_presentation))) return null;
                 var sp = item.server_presentation || {};
+                var aliasSp = alias && alias.server_presentation ? alias.server_presentation : null;
                 var onceOnly = (oneTimeSites || nestedNetwork || extendedEligible || strictUnsafe) && !peer;
-                if (onceOnly && (item.enabled === false || item.disabled || sp.enabled === false || sp.disabled || sp.requires_user_input)) return null;
-                var buttons = [sp.decision_buttons, sp.buttons, sp.actions].find(Array.isArray);
-                var rawOptions = item.decision_options;
-                if (rawOptions != null && !Array.isArray(rawOptions)) return null;
-                var options = null;
-                if (rawOptions) {
-                  options = [];
-                  for (var opt of rawOptions) {
-                    if (typeof opt === 'string') {
-                      options.push(opt);
-                    } else if (opt && typeof opt === 'object') {
-                      var okind = opt.kind || opt.decision || opt.value || '';
-                      if (!okind) continue;
-                      if (opt.disabled === true || opt.enabled === false || (onceOnly && opt.requires_user_input)) continue;
-                      if (okind === 'allow_once' && (opt.scope || (opt.label && opt.label.scope))) continue;
-                      options.push(okind);
-                    } else {
-                      return null;
+                var extractButtons = function (p) {
+                  if (!p) return null;
+                  var found = null;
+                  for (var bk of ['decision_buttons', 'buttons', 'actions', 'decision_options']) {
+                    if (p[bk] != null) {
+                      if (!Array.isArray(p[bk])) return false;
+                      for (var bi = 0; bi < p[bk].length; bi++) {
+                        var be = p[bk][bi];
+                        if (be == null || (typeof be !== 'string' && (typeof be !== 'object' || Array.isArray(be)))) {
+                          return false;
+                        }
+                      }
+                      if (!found) found = p[bk];
                     }
                   }
-                }
+                  return found;
+                };
+                var buttons = extractButtons(sp);
+                if (buttons === false) return null;
+                var aliasButtons = extractButtons(aliasSp);
+                if (aliasButtons === false) return null;
+                var rawOptions = item.decision_options;
+                if (rawOptions != null && !Array.isArray(rawOptions)) return null;
+                var aliasRawOptions = alias ? alias.decision_options : null;
+                if (aliasRawOptions != null && !Array.isArray(aliasRawOptions)) return null;
+                var optionAlwaysScope = null;
+                var parseOptions = function (arr) {
+                  if (!arr) return null;
+                  var out = [];
+                  for (var opt of arr) {
+                    if (typeof opt === 'string') {
+                      out.push(mapOptionKind(opt, extendedActions));
+                    } else if (opt && typeof opt === 'object' && !Array.isArray(opt)) {
+                      var okind = mapOptionKind(opt.kind || opt.decision || opt.value || '', extendedActions);
+                      if (!okind) continue;
+                      if (opt.disabled === true || opt.enabled === false || needsUserInput(opt)) continue;
+                      if (!extendedActions && okind === 'allow_once' && (opt.scope || (opt.label && opt.label.scope))) continue;
+                      if (okind === 'allow_always' && !optionAlwaysScope) {
+                        var os = opt.scope || (opt.label && opt.label.scope);
+                        if (typeof os === 'string' && os.trim()) optionAlwaysScope = os.trim();
+                      }
+                      out.push(okind);
+                    } else {
+                      return false;
+                    }
+                  }
+                  return out;
+                };
+                var options = parseOptions(rawOptions);
+                if (options === false) return null;
+                var aliasOptions = parseOptions(aliasRawOptions);
+                if (aliasOptions === false) return null;
+                var findButton = function (list, decision) {
+                  if (!list) return null;
+                  return list.find(function (b) {
+                    if (typeof b === 'string') return mapOptionKind(b, extendedActions) === decision;
+                    return b && mapOptionKind(b.kind || b.decision || b.value || '', extendedActions) === decision;
+                  });
+                };
+                var buttonBlocked = function (btn) {
+                  return !btn || (typeof btn === 'object' && (btn.disabled === true || btn.enabled === false || needsUserInput(btn)));
+                };
+                // Option B in extended mode: prefer allow_once, then allow_session, then allow_always.
+                var decisionOrder = extendedActions
+                  ? ['allow_once', 'allow_session', 'allow_always']
+                  : (onceOnly ? ['allow_once'] : ['allow_always', 'allow_once', 'allow_session']);
                 // When both lists are supplied, only their intersection is actionable.
-                for (var decision of (onceOnly ? ['allow_once'] : ['allow_always', 'allow_once', 'allow_session'])) {
-                  var button = buttons && buttons.find(function (b) { return b && b.kind === decision; });
+                for (var decision of decisionOrder) {
+                  var button = findButton(buttons, decision);
+                  var aliasBtn = findButton(aliasButtons, decision);
                   if ((!options && !buttons) || (options && !options.includes(decision)) ||
-                      (buttons && (!button || button.disabled || button.enabled === false || (onceOnly && button.requires_user_input)))) continue;
+                      (aliasOptions && !aliasOptions.includes(decision)) ||
+                      (buttons && buttonBlocked(button)) ||
+                      (aliasButtons && buttonBlocked(aliasBtn))) continue;
                   var payload = { approval_id: id, decision: decision, notification_channel: 'ui' };
                   if (decision === 'allow_always') {
-                    var label = button && button.label;
+                    var label = button && typeof button === 'object' ? button.label : null;
                     var scope = (label && label.kind === 'allow_always_scoped' && label.scope) ||
-                      item.always_scope || item.allow_always_scope;
-                    if (label && label.kind === 'allow_always_scoped' && !scope) continue;
+                      (button && typeof button === 'object' && button.scope) || optionAlwaysScope || item.always_scope || item.allow_always_scope;
+                    if (!extendedActions && label && label.kind === 'allow_always_scoped' && !scope) continue;
                     if (scope) payload.always_scope = payload.allow_always_scope = scope;
                   }
                   return payload;
@@ -533,8 +636,8 @@ public final class AutoApproveHelper {
         sb.append("    'allow', 'allow access', 'allow access to this site', 'approve', 'approve access', 'accept', 'receive'\n");
         sb.append("  ];\n");
         sb.append("  var ALLOW_ONCE_TEXTS = [\n");
-        sb.append("    '允许一次', '仅允许一次', '仅此次允许', '接受一次', '仅接受一次', '接收一次',\n");
-        sb.append("    'allow once', 'allow just once', 'just this once', 'accept once', 'receive once'\n");
+        sb.append("    '允许一次', '仅允许一次', '仅此次允许', '接受一次', '仅接受一次', '接收一次', '发送一次', '仅发送一次',\n");
+        sb.append("    'allow once', 'allow just once', 'just this once', 'accept once', 'receive once', 'send once'\n");
         sb.append("  ];\n");
         sb.append("  var REJECT_TEXTS = [\n");
         sb.append("    '拒绝', '拒绝访问', '不允许', '取消', 'reject', 'deny', 'cancel',\n");
@@ -573,9 +676,7 @@ public final class AutoApproveHelper {
         sb.append("  var RPC_APPROVAL_POLL_MS = 2000;\n");
         sb.append("  var RPC_TRANSPORT_WAKE_MS = 15000;\n");
         sb.append("  var RE_RPC_PEER_SAFE = /(receive\\s+files?\\s+(?:from|sent\\s+by)\\s+a\\s+contact|wants?\\s+to\\s+(?:receive|send).{0,60}(?:contact|peer|muse)|send\\s+files?\\s+to\\s+a\\s+contact|接受来自|接收来自|发给.{0,12}联系人|发送.{0,20}(?:给|至).{0,24}(?:联系人|muse|_[0-9]{2,6})|sharing\\s+rules?|分享规则|共享规则|pair\\s+with|peer\\s+device|peer_connection|peer_transfer|peer_media|peer_file|incoming_peer|outgoing_peer|contact_file|建立连接|互信|muse\\s*互联|muse\\s*network)/i;\n");
-        sb.append("  var RE_RPC_UNSAFE = /(checkout|payment|wallet|stripe|shopify|credit_card|credential_selection|browser_credential|jarvis|passkey|purchase|delete_account|password|otp|付款|支付|付款方式|银行卡|信用卡|删号|密码|验证码)/i;\n");
-        sb.append("  var RE_RPC_HARD_UNSAFE = /(?:^|[^A-Za-z])(checkout|payments?|wallets?|stripe|shopify|credit[ _-]?cards?|purchases?|billing|charge[ _-]?card|bank[ _-]?transfer|wire[ _-]?transfer|transfer[ _-]?money|delete[ _-]?account|deactivate|reset[ _-]?account|log\\s*out|sign\\s*out|oauth_revoke|format_disk|otps?)(?:$|[^A-Za-z])|rm\\s+-rf|delete\\s+(?:my\\s+)?(?:account|database|permanently)|付款|支付|付款方式|银行卡|信用卡|充值|转账|立即购买|确认购买|确认订阅|付费订阅|购买订阅|删号|停用账[号户]|更改邮箱|修改密码|重置密码|输入密码|验证码/i;\n");
-        sb.append("  var RE_RPC_HARD_BLOCKED_TYPE = /^(checkout|payment|billing|purchase|delete_account|peer_|contact_|sharing_rule|muse_network)/i;\n");
+        sb.append("  var RE_RPC_UNSAFE = /(checkout|payment|wallet|stripe|shopify|credit_card|credentials?|jarvis|passkey|purchase|delete_account|password|otp|付款|支付|付款方式|银行卡|信用卡|删号|密码|验证码)/i;\n");
         sb.append("\n");
         sb.append("  var running = false;\n");
         sb.append("  var allowBackground = false;\n");

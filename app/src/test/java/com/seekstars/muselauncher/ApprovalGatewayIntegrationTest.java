@@ -396,4 +396,28 @@ public class ApprovalGatewayIntegrationTest {
         assertThrows(IOException.class, gateway.start(7)::begin);
         assertEquals(1, server.getRequestCount());
     }
+
+    @Test public void gatewayChannelAllowsOptionBDecisionsOnlyWhenExtendedPolicyEnabled() throws Exception {
+        boolean[] ext = {false};
+        gateway.setExtendedPolicy(() -> ext[0]);
+        NativeApprovalClient client = handoff("old");
+        NativeApprovalClient.Channel channel = gateway.offer(7).open(ev -> {});
+        JSONObject sessionParams = new JSONObject()
+                .put("approval_id", "sess-1").put("decision", "allow_session").put("notification_channel", "ui");
+        assertThrows(IllegalStateException.class,
+                () -> channel.request("egress.approval.decide", sessionParams, TARGET, r -> {}));
+
+        ext[0] = true;
+        server.enqueue(new MockResponse().setResponseCode(200));
+        channel.request("egress.approval.decide", sessionParams, TARGET, r -> {});
+        pump();
+        JSONObject alwaysParams = new JSONObject()
+                .put("approval_id", "alw-1").put("decision", "allow_always").put("notification_channel", "ui")
+                .put("always_scope", "host:bringyour.com").put("allow_always_scope", "host:bringyour.com");
+        server.enqueue(new MockResponse().setResponseCode(200));
+        channel.request("egress.approval.decide", alwaysParams, TARGET, r -> {});
+        pump();
+        channel.close();
+        client.disableAll();
+    }
 }

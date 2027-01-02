@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -84,15 +85,11 @@ final class MuseGatewayClient {
                     + "oauth_revoke|fill_envelope|card_?fill|payment_checkout|"
                     + "充值|转账|立即购买|确认购买|确认订阅|付费订阅|购买订阅|停用账[号户]|更改邮箱|修改密码|重置密码|输入密码",
             Pattern.CASE_INSENSITIVE);
-    private static final Pattern HARD_DANGEROUS = Pattern.compile(
-            "rm\\s+-rf|format_disk|delete\\s+(?:my\\s+)?(?:account|database|permanently)|"
-                    + "billing|charge\\s+card|bank\\s+transfer|wire\\s+transfer|transfer\\s+money|"
-                    + "deactivate|reset\\s+account|log\\s*out|sign\\s*out|"
-                    + "oauth_revoke|card_?fill|payment_checkout|"
-                    + "充值|转账|立即购买|确认购买|确认订阅|付费订阅|购买订阅|停用账[号户]|更改邮箱|修改密码|重置密码|输入密码",
-            Pattern.CASE_INSENSITIVE);
     private static final Pattern HARD_BLOCKED_TYPE = Pattern.compile(
-            "^(checkout|payment|billing|purchase|delete_account|peer_|contact_|sharing_rule|muse_network)",
+            "^(checkout|payment|billing|purchase|delete_account)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern PEER_APPROVAL_TYPE = Pattern.compile(
+            "^(peer_|contact_|sharing_rule|muse_network|incoming_peer|outgoing_peer)",
             Pattern.CASE_INSENSITIVE);
     private static final Set<String> TERMINAL_STATUSES = Set.of(
             "approved", "auto_allowed", "auto_allow", "denied", "rejected", "resolved",
@@ -124,14 +121,27 @@ final class MuseGatewayClient {
     private final Map<String, GatewayCreds> credsCache = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile BooleanSupplier extendedApprovalsSupplier = () -> false;
+    private volatile LongPredicate peerApprovalsPredicate = id -> false;
 
     void setExtendedApprovalsSupplier(BooleanSupplier supplier) {
         this.extendedApprovalsSupplier = supplier != null ? supplier : () -> false;
     }
 
+    void setPeerApprovalsPredicate(LongPredicate predicate) {
+        this.peerApprovalsPredicate = predicate != null ? predicate : id -> false;
+    }
+
     boolean isExtendedApprovalsEnabled() {
         try {
             return extendedApprovalsSupplier.getAsBoolean();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    boolean isPeerApprovalsEnabled(long accountId) {
+        try {
+            return peerApprovalsPredicate.test(accountId);
         } catch (RuntimeException ignored) {
             return false;
         }
@@ -769,7 +779,7 @@ final class MuseGatewayClient {
                             Consumer<NativeApprovalClient.Reply> result) {
             boolean read = "egress.approvals".equals(method) && params != null && params.length() == 0;
             boolean write = "egress.approval.decide".equals(method) && params != null
-                    && NativeApprovalPolicy.isOneTimePayload(params);
+                    && NativeApprovalPolicy.isAllowedDecisionPayload(params, isExtendedApprovalsEnabled());
             if (channelClosed.get() || !target.equals(expectedTarget) || !(read || write)) {
                 throw new IllegalStateException("Invalid Muse native approval request");
             }
@@ -860,7 +870,9 @@ final class MuseGatewayClient {
             JSONObject raw = parseJsonObject(resp.body, MAX_APPROVALS_BYTES);
             Map<String, Long> freshRevisions = new HashMap<>();
             boolean extended = isExtendedApprovalsEnabled();
-            JSONObject normalized = normalizeSentinelApprovals(raw, wallClock.getAsLong(), freshRevisions, extended);
+            boolean allowPeer = isPeerApprovalsEnabled(accountId);
+            JSONObject normalized = normalizeSentinelApprovals(
+                    raw, wallClock.getAsLong(), freshRevisions, extended, allowPeer);
             if (normalized == null) {
                 JSONObject resObj = raw.optJSONObject("result");
                 MuseL3Log.w("sentinel-read acct=" + accountId + " rejected reason="
@@ -886,15 +898,17 @@ final class MuseGatewayClient {
             if (!isSafeApprovalIdSegment(idStr)) throw new GatewayException("Invalid approval_id");
             MuseNoiseSession live = ensureSession(cookie, proxy);
             Long rev = revisionsByApprovalId.get(idStr);
-            UnaryResponse resp = sendDecide(live, idStr, rawId, rev);
+            UnaryResponse resp = sendDecide(live, idStr, rawId, params, rev);
             if (resp.status == 409) {
                 // Revision conflict: re-read snapshot once before deciding.
                 UnaryResponse reread = live.unaryCall(MuseNoiseProtobuf.SERVICE_SENTINEL, "GET", "/approvals", null, 5_000L);
                 if (reread.status >= 200 && reread.status < 300) {
                     Map<String, Long> freshRevs = new HashMap<>();
                     boolean extended = isExtendedApprovalsEnabled();
+                    boolean allowPeer = isPeerApprovalsEnabled(accountId);
                     JSONObject norm = normalizeSentinelApprovals(
-                            parseJsonObject(reread.body, MAX_APPROVALS_BYTES), wallClock.getAsLong(), freshRevs, extended);
+                            parseJsonObject(reread.body, MAX_APPROVALS_BYTES),
+                            wallClock.getAsLong(), freshRevs, extended, allowPeer);
                     if (norm != null) {
                         revisionsByApprovalId.clear();
                         revisionsByApprovalId.putAll(freshRevs);
@@ -902,9 +916,11 @@ final class MuseGatewayClient {
                         if (pending != null && !pending.containsKey(idStr)) {
                             return okReply();
                         }
-                        if (pending != null && pending.containsKey(idStr)
-                                && NativeApprovalPolicy.decision(pending.get(idStr), extended) != null) {
-                            resp = sendDecide(live, idStr, rawId, freshRevs.get(idStr));
+                        if (pending != null && pending.containsKey(idStr)) {
+                            JSONObject freshDecision = NativeApprovalPolicy.decision(pending.get(idStr), extended, allowPeer);
+                            if (freshDecision != null) {
+                                resp = sendDecide(live, idStr, rawId, freshDecision, freshRevs.get(idStr));
+                            }
                         }
                     }
                 }
@@ -933,14 +949,25 @@ final class MuseGatewayClient {
             return okReply();
         }
 
-        private UnaryResponse sendDecide(MuseNoiseSession live, String idStr, Object rawId, Long revision)
+        private UnaryResponse sendDecide(MuseNoiseSession live, String idStr, Object rawId,
+                                         JSONObject decisionParams, Long revision)
                 throws IOException {
             JSONObject body;
             try {
+                String decision = decisionParams != null
+                        ? decisionParams.optString("decision", "allow_once") : "allow_once";
                 body = new JSONObject()
                         .put("approval_id", rawId)
-                        .put("decision", "allow_once")
+                        .put("decision", decision)
                         .put("notification_channel", "ui");
+                if (decisionParams != null && "allow_always".equals(decision)) {
+                    String scope = decisionParams.optString("always_scope", "").trim();
+                    if (scope.isEmpty()) scope = decisionParams.optString("allow_always_scope", "").trim();
+                    if (!scope.isEmpty()) {
+                        body.put("always_scope", scope);
+                        body.put("allow_always_scope", scope);
+                    }
+                }
                 if (revision != null && revision >= 0L) {
                     body.put("expected_message_revision", revision);
                 }
@@ -1332,12 +1359,19 @@ final class MuseGatewayClient {
      * extracting {@code message_revision} per approval ID.
      */
     static JSONObject normalizeSentinelApprovals(JSONObject raw, long nowMs, Map<String, Long> revisionsOut) {
-        return normalizeSentinelApprovals(raw, nowMs, revisionsOut, false);
+        return normalizeSentinelApprovals(raw, nowMs, revisionsOut, false, false);
     }
 
     static JSONObject normalizeSentinelApprovals(JSONObject raw, long nowMs,
                                                  Map<String, Long> revisionsOut,
                                                  boolean extended) {
+        return normalizeSentinelApprovals(raw, nowMs, revisionsOut, extended, false);
+    }
+
+    static JSONObject normalizeSentinelApprovals(JSONObject raw, long nowMs,
+                                                 Map<String, Long> revisionsOut,
+                                                 boolean extended,
+                                                 boolean allowPeer) {
         if (raw == null || isIncompleteEnvelope(raw)) return null;
         JSONObject container = raw.optJSONObject("result") != null ? raw.optJSONObject("result") : raw;
         if (container == null || isIncompleteEnvelope(container)) return null;
@@ -1393,7 +1427,7 @@ final class MuseGatewayClient {
                 if (rev >= 0L && revisionsOut != null) revisionsOut.put(idKey, rev);
             }
             JSONObject aliasItem = aliasById != null ? aliasById.get(idKey) : null;
-            JSONObject canonical = normalizeSentinelItem(item, aliasItem, extended);
+            JSONObject canonical = normalizeSentinelItem(item, aliasItem, extended, allowPeer);
             if (canonical == null) {
                 // Fail-closed per row rather than discarding the entire queue.
                 try {
@@ -1534,19 +1568,29 @@ final class MuseGatewayClient {
         return false;
     }
 
+    private static boolean isPendingStatusAlias(String low) {
+        return "pending".equals(low) || "awaiting_approval".equals(low)
+                || "awaiting_review".equals(low) || "pending_review".equals(low)
+                || "open".equals(low);
+    }
+
     private static boolean isResolvedOrExpired(JSONObject item, JSONObject outer, boolean pendingOnly, long nowMs) {
         String status = optNonEmptyString(item, "status");
         if (status == null) status = optNonEmptyString(outer, "status");
         if (status != null) {
             String low = status.toLowerCase(Locale.ROOT);
             if (TERMINAL_STATUSES.contains(low)) return true;
-            if (!"pending".equals(low)) return false; // Leave non-pending/unknown to fail strict validation downstream.
-        } else if (!pendingOnly) {
-            return false;
         }
         if (!item.isNull("decision") || !item.isNull("decided_at") || !item.isNull("resolved_at")) return true;
         long exp = item.optLong("request_expires_at_ms", item.optLong("expires_at_ms", 0L));
-        return exp > 0L && nowMs > 0L && exp <= nowMs;
+        if (exp > 0L && nowMs > 0L && exp <= nowMs) return true;
+        if (status != null) {
+            String low = status.toLowerCase(Locale.ROOT);
+            if (!isPendingStatusAlias(low)) return false;
+        } else if (!pendingOnly) {
+            return false;
+        }
+        return false;
     }
 
     private static Object extractApprovalId(JSONObject item) {
@@ -1565,25 +1609,40 @@ final class MuseGatewayClient {
         return null;
     }
 
-    private static JSONObject normalizeSentinelItem(JSONObject item, JSONObject aliasItem, boolean extended) {
+    private static JSONObject normalizeSentinelItem(JSONObject item, JSONObject aliasItem,
+                                                    boolean extended, boolean allowPeer) {
         Object id = extractApprovalId(item);
         if (id == null) return null;
         try {
             JSONObject out = new JSONObject();
             out.put("approval_id", id);
             String status = optNonEmptyString(item, "status");
+            boolean unknownNonTerminalStatus = false;
             if (status != null) {
                 String lowStatus = status.toLowerCase(Locale.ROOT);
-                out.put("status", "pending".equals(lowStatus) ? "pending" : status);
+                if ("pending".equals(lowStatus) || "awaiting_approval".equals(lowStatus)
+                        || "awaiting_review".equals(lowStatus) || "pending_review".equals(lowStatus)
+                        || "open".equals(lowStatus)) {
+                    out.put("status", "pending");
+                } else {
+                    // Isolate one unexpected non-terminal status row as manual_only instead of nuking the whole queue.
+                    out.put("status", "pending");
+                    unknownNonTerminalStatus = true;
+                }
             }
 
             boolean isNet = isNetworkPayloadItem(item);
-            String unsafeWhy = sentinelUnsafeReason(item, isNet, extended);
+            boolean peerItem = allowPeer && isPeerApprovalItem(item);
+            String unsafeWhy = sentinelUnsafeReason(item, isNet, extended, allowPeer, peerItem);
             if (unsafeWhy == null && aliasItem != null && aliasItem != item) {
-                unsafeWhy = sentinelUnsafeReason(aliasItem, isNet || isNetworkPayloadItem(aliasItem), extended);
+                unsafeWhy = sentinelUnsafeReason(aliasItem, isNet || isNetworkPayloadItem(aliasItem),
+                        extended, allowPeer, peerItem || (allowPeer && isPeerApprovalItem(aliasItem)));
+            }
+            if (unsafeWhy == null && unknownNonTerminalStatus) {
+                unsafeWhy = "status:" + status;
             }
             boolean unsafe = unsafeWhy != null;
-            String classifiedType = unsafe ? "manual_only" : classifySentinelType(item, extended);
+            String classifiedType = unsafe ? "manual_only" : classifySentinelType(item, extended, allowPeer, peerItem);
 
             if (Boolean.TRUE.equals(item.opt("disabled"))) out.put("disabled", true);
             if (Boolean.FALSE.equals(item.opt("enabled"))) out.put("enabled", false);
@@ -1611,20 +1670,62 @@ final class MuseGatewayClient {
             if (domain != null) out.put("domain", domain);
 
             if (!unsafe) {
-                JSONArray opts = normalizeDecisionOptions(item.optJSONArray("decision_options"));
+                String alwaysScope = firstNonEmpty(item, "always_scope", "allow_always_scope");
+                String[] scopeOut = new String[]{alwaysScope};
+                JSONArray opts = normalizeDecisionOptions(item.optJSONArray("decision_options"), extended, scopeOut);
+                if (aliasItem != null && aliasItem != item && aliasItem.has("decision_options")
+                        && !aliasItem.isNull("decision_options")) {
+                    JSONArray aliasOpts = normalizeDecisionOptions(
+                            aliasItem.optJSONArray("decision_options"), extended, scopeOut);
+                    if (aliasOpts == null) {
+                        classifiedType = "manual_only";
+                        opts = null;
+                    } else if (opts != null) {
+                        opts = intersectOptionArrays(opts, aliasOpts);
+                    } else {
+                        opts = aliasOpts;
+                    }
+                }
                 if (opts != null) out.put("decision_options", opts);
 
+                JSONObject normSp = null;
+                boolean badSp = false;
                 if (item.has("server_presentation") && !item.isNull("server_presentation")) {
                     JSONObject sp = item.optJSONObject("server_presentation");
-                    JSONObject normSp = sp != null ? normalizeServerPresentation(sp) : null;
-                    if (normSp != null) {
-                        out.put("server_presentation", normSp);
-                    } else {
-                        // Fail-closed: an unreadable server_presentation must NEVER be omitted to let decision_options pass!
-                        classifiedType = "manual_only";
-                        MuseL3Log.w("normalize-item id=" + MuseL3Log.shortHash(id.toString())
-                                + " failClosed=bad_server_presentation");
+                    normSp = sp != null ? normalizeServerPresentation(sp, extended, scopeOut) : null;
+                    if (normSp == null) badSp = true;
+                }
+                if (!badSp && aliasItem != null && aliasItem != item
+                        && aliasItem.has("server_presentation") && !aliasItem.isNull("server_presentation")) {
+                    JSONObject asp = aliasItem.optJSONObject("server_presentation");
+                    JSONObject aliasNormSp = asp != null ? normalizeServerPresentation(asp, extended, scopeOut) : null;
+                    if (aliasNormSp == null || Boolean.TRUE.equals(aliasNormSp.opt("disabled"))
+                            || Boolean.FALSE.equals(aliasNormSp.opt("enabled"))
+                            || Boolean.TRUE.equals(aliasNormSp.opt("requires_user_input"))) {
+                        badSp = true;
+                    } else if (normSp == null) {
+                        normSp = aliasNormSp;
+                    } else if (aliasNormSp.has("buttons")) {
+                        if (normSp.has("buttons")) {
+                            normSp.put("buttons", intersectButtonArrays(
+                                    normSp.optJSONArray("buttons"), aliasNormSp.optJSONArray("buttons")));
+                        } else {
+                            normSp.put("buttons", aliasNormSp.optJSONArray("buttons"));
+                        }
                     }
+                }
+                if (badSp) {
+                    // Fail-closed: an unreadable or blocked server_presentation must NEVER be omitted!
+                    classifiedType = "manual_only";
+                    MuseL3Log.w("normalize-item id=" + MuseL3Log.shortHash(id.toString())
+                            + " failClosed=bad_server_presentation");
+                } else if (normSp != null && normSp.length() > 0) {
+                    out.put("server_presentation", normSp);
+                }
+                alwaysScope = scopeOut[0];
+                if (extended && alwaysScope != null) {
+                    out.put("always_scope", alwaysScope);
+                    out.put("allow_always_scope", alwaysScope);
                 }
             }
             out.put("approval_type", classifiedType);
@@ -1632,7 +1733,7 @@ final class MuseGatewayClient {
                     + " rawType=" + firstNonEmpty(item, "approval_type", "type", "kind")
                     + " payloadType=" + firstNonEmpty(payloadObj, "approval_type", "type", "kind")
                     + " hasNetPay=" + (networkPayload != null)
-                    + " ext=" + extended
+                    + " ext=" + extended + " peer=" + allowPeer
                     + " classified=" + classifiedType + " unsafe=" + unsafe
                     + (unsafeWhy != null ? " why=" + unsafeWhy : "")
                     + " hasOpts=" + out.has("decision_options") + " hasSp=" + out.has("server_presentation"));
@@ -1640,6 +1741,27 @@ final class MuseGatewayClient {
         } catch (JSONException invalid) {
             return null;
         }
+    }
+
+    private static boolean isPeerApprovalItem(JSONObject item) {
+        if (item == null) return false;
+        String rawType = firstNonEmpty(item, "approval_type", "type", "kind");
+        JSONObject payload = item.optJSONObject("payload");
+        String payloadType = payload != null ? firstNonEmpty(payload, "approval_type", "type", "kind") : null;
+        String category = firstNonEmpty(item, "category", "tool_name", "action_type");
+        if ((rawType != null && PEER_APPROVAL_TYPE.matcher(rawType).find())
+                || (payloadType != null && PEER_APPROVAL_TYPE.matcher(payloadType).find())
+                || (category != null && PEER_APPROVAL_TYPE.matcher(category).find())) {
+            return true;
+        }
+        boolean isOutgoingMedia = Boolean.TRUE.equals(item.opt("outgoing_media_approval"))
+                || "outgoing_media".equalsIgnoreCase(rawType)
+                || "outgoing_media".equalsIgnoreCase(payloadType);
+        boolean hasPeerRef = optNonEmptyString(item, "peer_id") != null
+                || optNonEmptyString(item, "contact_id") != null
+                || (payload != null && (optNonEmptyString(payload, "peer_id") != null
+                || optNonEmptyString(payload, "contact_id") != null));
+        return isOutgoingMedia && hasPeerRef;
     }
 
     private static boolean isNetworkPayloadItem(JSONObject item) {
@@ -1651,20 +1773,39 @@ final class MuseGatewayClient {
                 && payload.optJSONObject("network_payload") != null;
     }
 
+    private static boolean requiresUserInputFlag(JSONObject obj) {
+        if (obj == null) return false;
+        return Boolean.TRUE.equals(obj.opt("requires_user_input"))
+                || Boolean.TRUE.equals(obj.opt("requiresUserInput"))
+                || Boolean.TRUE.equals(obj.opt("user_input_required"))
+                || Boolean.TRUE.equals(obj.opt("needs_user_input"))
+                || Boolean.TRUE.equals(obj.opt("input_required"));
+    }
+
     private static String unsafeFlagReason(JSONObject obj, String path, boolean insideProcess,
-                                           boolean allowTopObservedCommand, boolean extended) {
+                                           boolean allowTopObservedCommand, boolean extended,
+                                           boolean allowPeer, boolean allowPeerMedia) {
         if (obj == null) return null;
-        // Always-blocked financial, account-destruction, and interactive flags.
+        // User-input prompts cannot be decided automatically in any mode.
+        if (requiresUserInputFlag(obj)) return "flag:" + path + ".requires_user_input";
+        if (extended) {
+            if ("$".equals(path)) {
+                if (Boolean.TRUE.equals(obj.opt("disabled"))) return "flag:" + path + ".disabled";
+                if (Boolean.FALSE.equals(obj.opt("enabled"))) return "flag:" + path + ".enabled=false";
+            }
+            return null;
+        }
+        // Strict mode: block financial, account-destruction, disabled, and sensitive flags.
         for (String flag : new String[]{
                 "browser_checkout_approval", "shopify_checkout_approval", "stripe_link_checkout_approval",
-                "requires_user_input", "disabled",
+                "disabled",
                 "payment_checkout", "card_fill", "oauth_revoke"
         }) {
             if (Boolean.TRUE.equals(obj.opt(flag))) return "flag:" + path + "." + flag;
         }
         if (Boolean.FALSE.equals(obj.opt("enabled"))) return "flag:" + path + ".enabled=false";
         for (String forbidden : new String[]{
-                "peer_id", "contact_id", "editable_message",
+                "editable_message",
                 "checkout_payload", "payment_payload",
                 "card_fill", "payment_checkout", "oauth_revoke"
         }) {
@@ -1672,13 +1813,22 @@ final class MuseGatewayClient {
             if (v instanceof String s && !s.trim().isEmpty()) return "forb:" + path + "." + forbidden;
             if (v instanceof JSONObject || Boolean.TRUE.equals(v)) return "forb:" + path + "." + forbidden;
         }
-        if (extended) return null;
+        if (!allowPeerMedia) {
+            for (String peerKey : new String[]{"peer_id", "contact_id"}) {
+                Object v = obj.opt(peerKey);
+                if (v instanceof String s && !s.trim().isEmpty()) return "forb:" + path + "." + peerKey;
+                if (v instanceof JSONObject || Boolean.TRUE.equals(v)) return "forb:" + path + "." + peerKey;
+            }
+        }
 
         for (String flag : new String[]{
                 "browser_credential_selection", "credential_selection_required", "credentialSelectionRequired",
-                "requires_vault_preapproval", "outgoing_media_approval", "fill_envelope"
+                "requires_vault_preapproval", "fill_envelope"
         }) {
             if (Boolean.TRUE.equals(obj.opt(flag))) return "flag:" + path + "." + flag;
+        }
+        if (!allowPeerMedia && Boolean.TRUE.equals(obj.opt("outgoing_media_approval"))) {
+            return "flag:" + path + ".outgoing_media_approval";
         }
         Object vault = obj.opt("vault_preapproval");
         if (Boolean.TRUE.equals(vault) || vault instanceof JSONObject) return "flag:" + path + ".vault_preapproval";
@@ -1713,29 +1863,39 @@ final class MuseGatewayClient {
      * Returns a zero-secret reason code (key path + rule kind) or null if safe.
      */
     private static String inspectUnsafeRecursive(Object node, String path, int depth, boolean insideProcess,
-                                                 boolean allowTopObservedCommand, boolean extended) {
+                                                 boolean allowTopObservedCommand, boolean extended,
+                                                 boolean allowPeer, boolean allowPeerMedia) {
         if (node == null || node == JSONObject.NULL) return null;
-        if (depth > 8) return "depth:" + path; // Fail-closed on unexpectedly deep nesting.
+        if (extended) {
+            if (depth > 24) return null; // Bound recursion safely without rejecting deep metadata.
+        } else if (depth > 8) {
+            return "depth:" + path; // Fail-closed on unexpectedly deep nesting in strict mode.
+        }
         if (node instanceof String s) {
             if (extended) {
-                if (HARD_DANGEROUS.matcher(s).find()) return "hard:" + path;
-                if (!insideProcess && NativeApprovalPolicy.containsHardManualKeyword(s)) return "hard_manual:" + path;
-            } else {
-                if (EXTRA_DANGEROUS.matcher(s).find()) return "extra:" + path;
-                if (!insideProcess && NativeApprovalPolicy.containsManualKeyword(s)) return "manual:" + path;
+                return null;
+            }
+            if (EXTRA_DANGEROUS.matcher(s).find()) return "extra:" + path;
+            boolean peerMediaTypeToken = allowPeerMedia
+                    && "outgoing_media".equalsIgnoreCase(s.trim())
+                    && (path.endsWith(".type") || path.endsWith(".approval_type") || path.endsWith(".kind"));
+            if (!insideProcess && !peerMediaTypeToken
+                    && NativeApprovalPolicy.containsManualKeyword(s, allowPeerMedia)) {
+                return "manual:" + path;
             }
             return null;
         }
         if (node instanceof JSONArray arr) {
             for (int i = 0; i < arr.length(); i++) {
                 String why = inspectUnsafeRecursive(arr.opt(i), path + "[]", depth + 1,
-                        insideProcess, allowTopObservedCommand, extended);
+                        insideProcess, allowTopObservedCommand, extended, allowPeer, allowPeerMedia);
                 if (why != null) return why;
             }
             return null;
         }
         if (node instanceof JSONObject obj) {
-            String flagWhy = unsafeFlagReason(obj, path, insideProcess, allowTopObservedCommand, extended);
+            String flagWhy = unsafeFlagReason(obj, path, insideProcess, allowTopObservedCommand,
+                    extended, allowPeer, allowPeerMedia);
             if (flagWhy != null) return flagWhy;
             for (Iterator<String> keys = obj.keys(); keys.hasNext();) {
                 String k = keys.next();
@@ -1744,7 +1904,7 @@ final class MuseGatewayClient {
                 boolean nextProcess = insideProcess || (depth == 0 && "process".equals(k));
                 String childPath = path.isEmpty() ? k : (path + "." + k);
                 String why = inspectUnsafeRecursive(obj.opt(k), childPath, depth + 1,
-                        nextProcess, allowTopObservedCommand, extended);
+                        nextProcess, allowTopObservedCommand, extended, allowPeer, allowPeerMedia);
                 if (why != null) return why;
             }
             return null;
@@ -1752,21 +1912,27 @@ final class MuseGatewayClient {
         return null;
     }
 
-    private static String sentinelUnsafeReason(JSONObject item, boolean allowTopObservedCommand, boolean extended) {
+    private static String sentinelUnsafeReason(JSONObject item, boolean allowTopObservedCommand,
+                                               boolean extended, boolean allowPeer, boolean allowPeerMedia) {
         if (item == null) return "null_item";
-        return inspectUnsafeRecursive(item, "$", 0, false, allowTopObservedCommand, extended);
+        return inspectUnsafeRecursive(item, "$", 0, false, allowTopObservedCommand, extended, allowPeer, allowPeerMedia);
     }
 
-    private static String classifySentinelType(JSONObject item, boolean extended) {
+    private static String classifySentinelType(JSONObject item, boolean extended, boolean allowPeer, boolean peerItem) {
+        if (extended) return NativeApprovalPolicy.EXTENDED_TYPE;
         String rawType = firstNonEmpty(item, "approval_type", "type", "kind");
         JSONObject payload = item.optJSONObject("payload");
         String payloadType = payload != null ? firstNonEmpty(payload, "approval_type", "type", "kind") : null;
 
-        if (extended) {
-            if ((rawType != null && HARD_BLOCKED_TYPE.matcher(rawType).find())
-                    || (payloadType != null && HARD_BLOCKED_TYPE.matcher(payloadType).find())) {
-                return "manual_only";
-            }
+        if ((rawType != null && HARD_BLOCKED_TYPE.matcher(rawType).find())
+                || (payloadType != null && HARD_BLOCKED_TYPE.matcher(payloadType).find())) {
+            return "manual_only";
+        }
+        boolean isPeerType = peerItem
+                || (rawType != null && PEER_APPROVAL_TYPE.matcher(rawType).find())
+                || (payloadType != null && PEER_APPROVAL_TYPE.matcher(payloadType).find());
+        if (isPeerType) {
+            return allowPeer ? NativeApprovalPolicy.PEER_TYPE : "manual_only";
         }
 
         // Fail-closed if top-level type and nested payload.type disagree.
@@ -1808,6 +1974,9 @@ final class MuseGatewayClient {
         // Fallback: egress requests omitting approval_type but carrying top-level host/url/domain.
         String category = firstNonEmpty(item, "category", "tool_name", "action_type");
         if (category != null && !SAFE_INFERRED_CATEGORIES.contains(category.toLowerCase(Locale.ROOT))) {
+            if (PEER_APPROVAL_TYPE.matcher(category).find()) {
+                return allowPeer ? NativeApprovalPolicy.PEER_TYPE : "manual_only";
+            }
             return extended && !HARD_BLOCKED_TYPE.matcher(category).find()
                     ? NativeApprovalPolicy.EXTENDED_TYPE : category;
         }
@@ -1824,52 +1993,74 @@ final class MuseGatewayClient {
         return s.contains(".") && !s.contains(" ") && !s.contains("@");
     }
 
-    private static JSONArray normalizeDecisionOptions(JSONArray raw) {
+    private static JSONArray normalizeDecisionOptions(JSONArray raw, boolean extended, String[] alwaysScopeOut) {
         if (raw == null) return null;
         Set<String> kinds = new LinkedHashSet<>();
         for (int i = 0; i < raw.length(); i++) {
             Object entry = raw.opt(i);
             if (entry == null || entry == JSONObject.NULL) continue;
             if (entry instanceof String s) {
-                String k = mapDecisionKind(s);
-                if (k == null) return null;
+                String k = mapDecisionKind(s, extended);
+                if (k == null) {
+                    if (extended) continue;
+                    return null;
+                }
                 kinds.add(k);
             } else if (entry instanceof JSONObject obj) {
                 String rawKind = firstNonEmpty(obj, "kind", "decision", "value", "id");
                 if (rawKind == null) continue;
-                String k = mapDecisionKind(rawKind);
-                if (k == null) return null;
+                String k = mapDecisionKind(rawKind, extended);
+                if (k == null) {
+                    if (extended) continue;
+                    return null;
+                }
+                boolean disabled = Boolean.TRUE.equals(obj.opt("disabled"))
+                        || Boolean.FALSE.equals(obj.opt("enabled"));
+                boolean needsInput = requiresUserInputFlag(obj);
+                String foundScope = optNonEmptyString(obj, "scope");
+                if (foundScope == null && obj.optJSONObject("label") != null) {
+                    foundScope = optNonEmptyString(obj.optJSONObject("label"), "scope");
+                }
                 if ("allow_once".equals(k)) {
-                    if (Boolean.TRUE.equals(obj.opt("disabled"))
-                            || Boolean.FALSE.equals(obj.opt("enabled"))
-                            || Boolean.TRUE.equals(obj.opt("requires_user_input"))
-                            || optNonEmptyString(obj, "scope") != null) {
-                        continue;
+                    boolean scoped = !extended && foundScope != null;
+                    if (disabled || needsInput || scoped) continue;
+                } else if (extended && ("allow_session".equals(k) || "allow_always".equals(k))) {
+                    if (disabled || needsInput) continue;
+                    if ("allow_always".equals(k) && foundScope != null
+                            && alwaysScopeOut != null && alwaysScopeOut.length > 0 && alwaysScopeOut[0] == null) {
+                        alwaysScopeOut[0] = foundScope;
                     }
-                    JSONObject label = obj.optJSONObject("label");
-                    if (label != null && optNonEmptyString(label, "scope") != null) continue;
                 }
                 kinds.add(k);
             } else {
+                if (extended) continue;
                 return null;
             }
         }
         return new JSONArray(kinds);
     }
 
-    private static JSONObject normalizeServerPresentation(JSONObject sp) throws JSONException {
+    private static JSONObject normalizeServerPresentation(JSONObject sp, boolean extended, String[] alwaysScopeOut)
+            throws JSONException {
         JSONObject out = new JSONObject();
         if (Boolean.TRUE.equals(sp.opt("disabled"))) out.put("disabled", true);
         if (Boolean.FALSE.equals(sp.opt("enabled"))) out.put("enabled", false);
-        if (Boolean.TRUE.equals(sp.opt("requires_user_input"))) out.put("requires_user_input", true);
+        if (requiresUserInputFlag(sp)) out.put("requires_user_input", true);
         JSONArray src = null;
         for (String key : new String[]{"decision_buttons", "buttons", "actions", "decision_options"}) {
-            if (sp.has(key) && sp.optJSONArray(key) != null) {
-                if (src != null) return null;
-                src = sp.optJSONArray(key);
+            if (!sp.has(key) || sp.isNull(key)) continue;
+            JSONArray candidate = sp.optJSONArray(key);
+            if (candidate == null) return null; // Fail-closed on malformed non-array button list.
+            if (src != null) {
+                if (extended) continue; // Prefer highest-priority button list in extended mode.
+                return null;
             }
+            src = candidate;
         }
-        if (src == null) return out.length() == 0 ? null : out;
+        if (src == null) {
+            if (out.length() > 0) return out;
+            return extended ? out : null;
+        }
         JSONArray buttons = new JSONArray();
         Set<String> seenKinds = new HashSet<>();
         for (int i = 0; i < src.length(); i++) {
@@ -1878,22 +2069,35 @@ final class MuseGatewayClient {
             boolean disabled = false;
             boolean needsInput = false;
             boolean scoped = false;
+            String foundScope = null;
             if (entry instanceof String s) {
                 rawKind = s;
             } else if (entry instanceof JSONObject obj) {
                 rawKind = firstNonEmpty(obj, "kind", "decision", "value");
                 disabled = Boolean.TRUE.equals(obj.opt("disabled")) || Boolean.FALSE.equals(obj.opt("enabled"));
-                needsInput = Boolean.TRUE.equals(obj.opt("requires_user_input"));
-                scoped = optNonEmptyString(obj, "scope") != null
-                        || (obj.optJSONObject("label") != null
-                        && optNonEmptyString(obj.optJSONObject("label"), "scope") != null);
+                needsInput = requiresUserInputFlag(obj);
+                foundScope = optNonEmptyString(obj, "scope");
+                if (foundScope == null && obj.optJSONObject("label") != null) {
+                    foundScope = optNonEmptyString(obj.optJSONObject("label"), "scope");
+                }
+                scoped = foundScope != null;
             } else {
                 return null;
             }
             if (rawKind == null) continue;
-            String k = mapDecisionKind(rawKind);
-            if (k == null) return null;
-            if ("allow_once".equals(k) && (disabled || needsInput || scoped)) continue;
+            String k = mapDecisionKind(rawKind, extended);
+            if (k == null) {
+                if (extended) continue;
+                return null;
+            }
+            if ("allow_once".equals(k) && (disabled || needsInput || (!extended && scoped))) continue;
+            if (extended && ("allow_session".equals(k) || "allow_always".equals(k)) && (disabled || needsInput)) {
+                continue;
+            }
+            if (extended && "allow_always".equals(k) && foundScope != null
+                    && alwaysScopeOut != null && alwaysScopeOut.length > 0 && alwaysScopeOut[0] == null) {
+                alwaysScopeOut[0] = foundScope;
+            }
             if (seenKinds.add(k)) {
                 buttons.put(new JSONObject().put("kind", k));
             }
@@ -1902,13 +2106,45 @@ final class MuseGatewayClient {
         return out;
     }
 
-    private static String mapDecisionKind(String raw) {
+    private static JSONArray intersectOptionArrays(JSONArray a, JSONArray b) {
+        Set<String> inB = new HashSet<>();
+        for (int i = 0; i < b.length(); i++) {
+            String v = b.optString(i, null);
+            if (v != null) inB.add(v);
+        }
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < a.length(); i++) {
+            String v = a.optString(i, null);
+            if (v != null && inB.contains(v)) out.put(v);
+        }
+        return out;
+    }
+
+    private static JSONArray intersectButtonArrays(JSONArray a, JSONArray b) {
+        if (a == null || b == null) return new JSONArray();
+        Set<String> inB = new HashSet<>();
+        for (int i = 0; i < b.length(); i++) {
+            JSONObject obj = b.optJSONObject(i);
+            String k = obj != null ? obj.optString("kind", null) : null;
+            if (k != null) inB.add(k);
+        }
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject obj = a.optJSONObject(i);
+            String k = obj != null ? obj.optString("kind", null) : null;
+            if (k != null && inB.contains(k)) out.put(obj);
+        }
+        return out;
+    }
+
+    private static String mapDecisionKind(String raw, boolean extended) {
         String low = raw.trim().toLowerCase(Locale.ROOT);
         return switch (low) {
             case "allow_once" -> "allow_once";
             case "allow_session" -> "allow_session";
             case "allow_always", "allow_always_scoped" -> "allow_always";
             case "deny", "deny_always", "reject", "cancel" -> "deny";
+            case "send_once", "approve_once", "once", "allow", "approve" -> extended ? "allow_once" : null;
             default -> null;
         };
     }

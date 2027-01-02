@@ -14,30 +14,30 @@ import java.util.regex.Pattern;
 /** A strict subset of AutoApproveHelper for an already authorized, target-bound account. */
 final class NativeApprovalPolicy {
     private static final String ONCE = "allow_once";
+    private static final String SESSION = "allow_session";
+    private static final String ALWAYS = "allow_always";
+    private static final String[] EXTENDED_DECISION_ORDER = {ONCE, SESSION, ALWAYS};
     static final String EXTENDED_TYPE = "extended_action";
+    static final String PEER_TYPE = "peer_action";
     private static final Pattern NON_BLANK = Pattern.compile("[^\\s\\p{Z}\\uFEFF]");
-    private static final Pattern MANUAL = Pattern.compile(
-            "(?<![A-Za-z])(checkout|payments?|wallets?|stripe|shopify|credit[ _-]?cards?|credentials?|"
-                    + "jarvis|passkeys?|purchases?|delete[ _-]?account|passwords?|otps?|peers?|contacts?|"
-                    + "outgoing_media|sharing[ _-]?rules?|pair with|muse network)(?![A-Za-z])|"
-                    + "付款|支付|银行卡|信用卡|删号|密码|验证码|互联|互信|联系人|共享规则|分享规则",
+    private static final Pattern PEER_KEYWORDS = Pattern.compile(
+            "(?<![A-Za-z])(peers?|contacts?|sharing[ _-]?rules?|pair with|muse network)(?![A-Za-z])|"
+                    + "互联|互信|联系人|共享规则|分享规则",
             Pattern.CASE_INSENSITIVE);
-    private static final Pattern HARD_MANUAL = Pattern.compile(
-            "(?<![A-Za-z])(checkout|payments?|wallets?|stripe|shopify|credit[ _-]?cards?|"
-                    + "purchases?|billing|charge[ _-]?card|bank[ _-]?transfer|wire[ _-]?transfer|transfer[ _-]?money|"
-                    + "delete[ _-]?account|deactivate|reset[ _-]?account|oauth_revoke|format_disk|"
-                    + "otps?|peers?|contacts?|sharing[ _-]?rules?|pair with|muse network)(?![A-Za-z])|"
-                    + "rm\\s+-rf|delete\\s+(?:my\\s+)?(?:account|database|permanently)|"
-                    + "付款|支付|付款方式|银行卡|信用卡|充值|转账|立即购买|确认购买|确认订阅|付费订阅|购买订阅|"
-                    + "删号|停用账[号户]|更改邮箱|修改密码|重置密码|输入密码|验证码|互联|互信|联系人|共享规则|分享规则",
+    private static final Pattern MANUAL_CORE = Pattern.compile(
+            "(?<![A-Za-z])(checkout|payments?|wallets?|stripe|shopify|credit[ _-]?cards?|credentials?|"
+                    + "jarvis|passkeys?|purchases?|delete[ _-]?account|passwords?|otps?|outgoing_media)(?![A-Za-z])|"
+                    + "付款|支付|银行卡|信用卡|删号|密码|验证码",
             Pattern.CASE_INSENSITIVE);
 
     static boolean containsManualKeyword(String decodedText) {
-        return decodedText != null && !decodedText.isEmpty() && MANUAL.matcher(decodedText).find();
+        return containsManualKeyword(decodedText, false);
     }
 
-    static boolean containsHardManualKeyword(String decodedText) {
-        return decodedText != null && !decodedText.isEmpty() && HARD_MANUAL.matcher(decodedText).find();
+    static boolean containsManualKeyword(String decodedText, boolean allowPeer) {
+        if (decodedText == null || decodedText.isEmpty()) return false;
+        if (MANUAL_CORE.matcher(decodedText).find()) return true;
+        return !allowPeer && PEER_KEYWORDS.matcher(decodedText).find();
     }
 
     private NativeApprovalPolicy() {}
@@ -111,33 +111,65 @@ final class NativeApprovalPolicy {
     }
 
     static boolean isOneTimePayload(JSONObject params) {
-        return params.length() == 3 && params.has("approval_id") && approvalId(params) != null
+        return params != null && params.length() == 3 && params.has("approval_id") && approvalId(params) != null
                 && ONCE.equals(params.opt("decision")) && "ui".equals(params.opt("notification_channel"));
+    }
+
+    static boolean isAllowedDecisionPayload(JSONObject params, boolean extended) {
+        if (!extended) return isOneTimePayload(params);
+        if (params == null || !params.has("approval_id") || approvalId(params) == null
+                || !"ui".equals(params.opt("notification_channel"))) {
+            return false;
+        }
+        Object dec = params.opt("decision");
+        if (!(ONCE.equals(dec) || SESSION.equals(dec) || ALWAYS.equals(dec))) return false;
+        for (Iterator<String> keys = params.keys(); keys.hasNext();) {
+            String key = keys.next();
+            switch (key) {
+                case "approval_id", "decision", "notification_channel" -> {}
+                case "always_scope", "allow_always_scope" -> {
+                    if (!ALWAYS.equals(dec)) return false;
+                    Object val = params.opt(key);
+                    if (!(val instanceof String s) || s.trim().isEmpty()) return false;
+                }
+                default -> { return false; }
+            }
+        }
+        return true;
     }
 
     /** Never upgrade a one-off request to a session or persistent grant. */
     static JSONObject decision(JSONObject item) {
-        return decision(item, false);
+        return decision(item, false, false);
+    }
+
+    static JSONObject decision(JSONObject item, boolean extended) {
+        return decision(item, extended, false);
     }
 
     /**
      * Evaluates whether a normalized approval item can receive a one-time {@code allow_once} decision.
-     * When {@code extended} is true, non-financial / non-destructive binary approvals (such as external
-     * media uploads, shell commands, or credential pre-approvals that do not require user input) are
-     * also eligible as {@link #EXTENDED_TYPE}, while still strictly limited to {@code allow_once}.
+     * When {@code extended} is true, every actionable non-input approval type is eligible regardless of
+     * category or keywords; only prompts requiring user input or with disabled/missing {@code allow_once}
+     * controls remain manual. When {@code allowPeer} is true (account belongs to an enabled network pool),
+     * inter-account peer/sharing-rule approvals are eligible as {@link #PEER_TYPE} even in strict mode.
      */
-    static JSONObject decision(JSONObject item, boolean extended) {
+    static JSONObject decision(JSONObject item, boolean extended, boolean allowPeer) {
         if (item == null || !unresolved(item) || !enabled(item)) return null;
         Object id = approvalId(item);
         Object type = uniqueField(item, "approval_type", "type", "kind");
         if (id == null || !(type instanceof String kind)) return null;
-        switch (kind) {
-            case "browser_navigation", "browser_site_access", "browser_access", "site_access",
-                    "website_access", "domain_access", "url_access", "web_access" -> {}
-            case EXTENDED_TYPE -> {
-                if (!extended) return null;
+        if (extended) {
+            if ("manual_only".equals(kind) || kind.trim().isEmpty()) return null;
+        } else {
+            switch (kind) {
+                case "browser_navigation", "browser_site_access", "browser_access", "site_access",
+                        "website_access", "domain_access", "url_access", "web_access" -> {}
+                case PEER_TYPE -> {
+                    if (!allowPeer) return null;
+                }
+                default -> { return null; }
             }
-            default -> { return null; }
         }
         // A new field can represent a second action or mandatory input. Leave it to the page.
         for (Iterator<String> keys = item.keys(); keys.hasNext();) {
@@ -149,37 +181,96 @@ final class NativeApprovalPolicy {
                 case "title", "summary", "reason", "url", "domain", "origin", "hostname" -> {
                     if (!(item.opt(key) instanceof String)) return null;
                 }
+                case "always_scope", "allow_always_scope" -> {
+                    if (!extended || !(item.opt(key) instanceof String)) return null;
+                }
                 default -> { return null; }
             }
         }
-        if (item.has("decision_options") && !offersOnce(item.optJSONArray("decision_options"), false)) return null;
+        JSONArray decisionOptions = item.has("decision_options") ? item.optJSONArray("decision_options") : null;
+        if (item.has("decision_options") && decisionOptions == null) return null;
+        JSONArray presentationButtons = null;
         if (item.has("server_presentation")) {
             JSONObject presentation = item.optJSONObject("server_presentation");
             if (presentation == null || !enabled(presentation)
                     || !knownFields(presentation, "decision_buttons", "buttons", "actions")) return null;
             Object buttons = uniqueField(presentation, "decision_buttons", "buttons", "actions");
-            if (!(buttons instanceof JSONArray list) || !offersOnce(list, true)) return null;
+            if (!(buttons instanceof JSONArray list)) return null;
+            presentationButtons = list;
         } else if (!item.has("decision_options")) return null;
-        for (Iterator<String> keys = item.keys(); keys.hasNext();) {
-            String key = keys.next();
-            Object val = item.opt(key);
-            if (val instanceof String s) {
-                if (extended ? containsHardManualKeyword(s) : containsManualKeyword(s)) return null;
+
+        String chosen = null;
+        if (!extended) {
+            if (decisionOptions != null && !offersOnce(decisionOptions, false)) return null;
+            if (presentationButtons != null && !offersOnce(presentationButtons, true)) return null;
+            chosen = ONCE;
+            boolean isExplicitPeer = allowPeer && PEER_TYPE.equals(kind);
+            for (Iterator<String> keys = item.keys(); keys.hasNext();) {
+                String key = keys.next();
+                Object val = item.opt(key);
+                if (val instanceof String s && containsManualKeyword(s, isExplicitPeer)) {
+                    return null;
+                }
             }
+        } else {
+            // Extended mode (Option B): prefer allow_once, then allow_session, then allow_always.
+            for (String candidate : EXTENDED_DECISION_ORDER) {
+                if (decisionOptions != null && !offersOptionExtended(decisionOptions, false, candidate)) continue;
+                if (presentationButtons != null && !offersOptionExtended(presentationButtons, true, candidate)) continue;
+                chosen = candidate;
+                break;
+            }
+            if (chosen == null) return null;
         }
         String raw = item.toString();
         if (raw == null) return null;
         try {
-            return new JSONObject().put("approval_id", id).put("decision", ONCE).put("notification_channel", "ui");
+            JSONObject payload = new JSONObject()
+                    .put("approval_id", id)
+                    .put("decision", chosen)
+                    .put("notification_channel", "ui");
+            if (extended && ALWAYS.equals(chosen)) {
+                String scope = item.optString("always_scope", "").trim();
+                if (scope.isEmpty()) scope = item.optString("allow_always_scope", "").trim();
+                if (!scope.isEmpty()) {
+                    payload.put("always_scope", scope);
+                    payload.put("allow_always_scope", scope);
+                }
+            }
+            return payload;
         } catch (JSONException invalidPayload) {
             return null;
         }
     }
 
+    private static boolean offersOptionExtended(JSONArray choices, boolean buttons, String targetKind) {
+        if (choices == null) return false;
+        for (int i = 0; i < choices.length(); i++) {
+            if (buttons) {
+                JSONObject button = choices.optJSONObject(i);
+                if (button == null) continue;
+                if (!targetKind.equals(button.opt("kind"))) continue;
+                if (!enabled(button)) continue;
+                return true;
+            } else {
+                Object entry = choices.opt(i);
+                if (targetKind.equals(entry)) return true;
+                if (entry instanceof JSONObject obj && targetKind.equals(obj.opt("kind")) && enabled(obj)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean enabled(JSONObject obj) {
         return (!obj.has("disabled") || Boolean.FALSE.equals(obj.opt("disabled")))
                 && (!obj.has("enabled") || Boolean.TRUE.equals(obj.opt("enabled")))
-                && (!obj.has("requires_user_input") || Boolean.FALSE.equals(obj.opt("requires_user_input")));
+                && (!obj.has("requires_user_input") || Boolean.FALSE.equals(obj.opt("requires_user_input")))
+                && (!obj.has("requiresUserInput") || Boolean.FALSE.equals(obj.opt("requiresUserInput")))
+                && (!obj.has("user_input_required") || Boolean.FALSE.equals(obj.opt("user_input_required")))
+                && (!obj.has("needs_user_input") || Boolean.FALSE.equals(obj.opt("needs_user_input")))
+                && (!obj.has("input_required") || Boolean.FALSE.equals(obj.opt("input_required")));
     }
 
     private static boolean knownFields(JSONObject obj, String... allowed) {

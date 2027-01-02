@@ -437,4 +437,84 @@ public class NativeApprovalClientTest {
         assertFalse(client.hasInFlightRequests());
         assertEquals(0L, client.latestInFlightDeadline());
     }
+
+    @Test public void failedWriteRetriesBoundedlyAfterCooldownAndFreshStillPendingRead() throws Exception {
+        Route route = detached(1);
+        client.pulse();
+        route.respond(pending("flaky-1"));
+        assertEquals(List.of("flaky-1"), route.writes);
+
+        // Explicit rejection fails the write and starts 60s retry cooldown.
+        route.respond(new JSONObject().put("ok", false));
+        assertTrue(client.backingOff(1));
+
+        // At +15s, channel backoff expires and fresh read succeeds, but 60s decide cooldown still holds the claim.
+        now += 15_001;
+        client.pulse();
+        route.respond(pending("flaky-1"));
+        assertEquals(List.of("flaky-1"), route.writes);
+
+        // After 60s cooldown, a fresh still-pending read retries once (attempt #2).
+        now += 60_000;
+        client.pulse();
+        route.respond(pending("flaky-1"));
+        assertEquals(List.of("flaky-1", "flaky-1"), route.writes);
+
+        // Fail attempts #2, #3, #4 (retries 1, 2, 3) -> after 3 retries (4 total writes), stops retrying.
+        route.respond(new JSONObject().put("ok", false));
+        now += 120_001;
+        client.pulse();
+        route.respond(pending("flaky-1"));
+        assertEquals(3, route.writes.size());
+        route.respond(new JSONObject().put("ok", false));
+
+        now += 240_001;
+        client.pulse();
+        route.respond(pending("flaky-1"));
+        assertEquals(4, route.writes.size());
+        route.respond(new JSONObject().put("ok", false));
+
+        // Exhausted retries: even much later, stays claimed unless explicitly reset.
+        now += 600_000;
+        client.pulse();
+        route.respond(pending("flaky-1"));
+        assertEquals(4, route.writes.size());
+
+        // Explicit reset (e.g. toggling extended mode ON) releases failed retries immediately.
+        client.resetFailedRetries();
+        client.pulse();
+        route.respond(pending("flaky-1"));
+        assertEquals(5, route.writes.size());
+        route.respond(new JSONObject().put("ok", true));
+    }
+
+    @Test public void sameTargetHandoffPreservesFailedWriteRetryCooldownAndResetability() throws Exception {
+        Route route = detached(1);
+        client.pulse();
+        route.respond(pending("handoff-retry"));
+        assertEquals(List.of("handoff-retry"), route.writes);
+
+        // Write fails -> enters 60s retry cooldown.
+        route.respond(new JSONObject().put("ok", false));
+        // Page takes over and hands back on the same target.
+        client.pageOpening(1);
+        assertTrue(client.handoff(1, route.snapshot("handoff-retry")));
+
+        // After 60s cooldown, retry state was preserved so a fresh read retries it!
+        now += 60_001;
+        client.pulse();
+        route.respond(pending("handoff-retry"));
+        assertEquals(List.of("handoff-retry", "handoff-retry"), route.writes);
+
+        // Fail again, hand off again, and verify resetFailedRetries() still finds and releases it.
+        route.respond(new JSONObject().put("ok", false));
+        client.pageOpening(1);
+        assertTrue(client.handoff(1, route.snapshot("handoff-retry")));
+        client.resetFailedRetries();
+        now += 15_001;
+        client.pulse();
+        route.respond(pending("handoff-retry"));
+        assertEquals(3, route.writes.size());
+        route.respond(new JSONObject().put("ok", true));
+    }
 }

@@ -434,12 +434,14 @@ public class AccountsStoreTest {
         assertTrue(s3.isTemplatesEnabled());
     }
 
-    /** 扩展自动审批默认关闭，开启/关闭持久化且独立于档位 */
+    /** 扩展自动审批默认关闭，开启/关闭持久化且旧版 v1 键不会静默继承 v2 全量策略 */
     @Test
-    public void autoApproveExtended_defaultsOffAndPersists() {
+    public void autoApproveExtended_defaultsOffPersistsAndResetsLegacyPolicy() {
         FakeKv kv = new FakeKv();
+        kv.putBoolean("auto_approve_extended", true);
         AccountsStore s1 = new AccountsStore(kv);
-        assertFalse(s1.isAutoApproveExtendedEnabled());
+        assertFalse("Legacy v1 key must not silently grant v2 extended policy",
+                s1.isAutoApproveExtendedEnabled());
 
         s1.setAutoApproveExtendedEnabled(true);
         AccountsStore s2 = new AccountsStore(kv);

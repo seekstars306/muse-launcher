@@ -1902,33 +1902,33 @@
         </LinearLayout>
     </androidx.drawerlayout.widget.DrawerLayout>
 
-    <!-- 全屏模式下：左缘手势条（置于顶层，向内划动唤回侧栏） + 一步退出悬浮胶囊 -->
+    <!-- 全屏模式下：左缘手势条（避开顶部与底部） + 右缘超细半透明贴边小把手（不遮挡正文与按钮） -->
     <View
         android:id="@+id/edgeSwipe"
         android:layout_width="16dp"
         android:layout_height="match_parent"
+        android:layout_marginTop="128dp"
+        android:layout_marginBottom="156dp"
         android:visibility="gone" />
 
-    <TextView
+    <FrameLayout
         android:id="@+id/btnExitFullscreen"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top|start"
-        android:layout_marginStart="10dp"
-        android:layout_marginTop="42dp"
-        android:alpha="0.72"
-        android:background="@drawable/bg_card"
+        android:layout_width="22dp"
+        android:layout_height="56dp"
+        android:layout_gravity="center_vertical|end"
         android:clickable="true"
+        android:contentDescription="@string/prod_exit_fullscreen"
         android:focusable="true"
-        android:paddingLeft="10dp"
-        android:paddingRight="10dp"
-        android:paddingTop="5dp"
-        android:paddingBottom="5dp"
-        android:text="@string/prod_exit_fullscreen"
-        android:textColor="@color/text_primary"
-        android:textSize="11.5sp"
-        android:textStyle="bold"
-        android:visibility="gone" />
+        android:visibility="gone">
+
+        <View
+            android:layout_width="4dp"
+            android:layout_height="38dp"
+            android:layout_gravity="center_vertical|end"
+            android:layout_marginEnd="3dp"
+            android:alpha="0.48"
+            android:background="@drawable/bg_exit_fullscreen_handle" />
+    </FrameLayout>
 
     <!-- 扩展插件运行容器（按需挂载沙箱 WebView，退出即销毁释放内存） -->
     <LinearLayout

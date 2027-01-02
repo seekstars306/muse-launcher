@@ -5,6 +5,7 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -21,23 +22,30 @@ final class ApprovalRpcChannel implements NativeApprovalClient.Channel {
     private final Supplier<String> liveToken;
     private final Runnable revoke;
     private final Consumer<Runnable> post;
+    private final BooleanSupplier extendedPolicy;
     private Call active;
     private boolean closed;
 
     ApprovalRpcChannel(ApprovalHttp http, String target, Supplier<String> liveToken, Runnable revoke,
                        Consumer<Runnable> post) {
+        this(http, target, liveToken, revoke, post, () -> false);
+    }
+
+    ApprovalRpcChannel(ApprovalHttp http, String target, Supplier<String> liveToken, Runnable revoke,
+                       Consumer<Runnable> post, BooleanSupplier extendedPolicy) {
         this.http = http;
         this.target = target;
         this.liveToken = liveToken;
         this.revoke = revoke;
         this.post = post;
+        this.extendedPolicy = extendedPolicy != null ? extendedPolicy : () -> false;
     }
 
     @Override public void request(String method, JSONObject params, String expectedTarget,
                                   Consumer<NativeApprovalClient.Reply> result) {
         boolean read = "egress.approvals".equals(method) && params != null && params.length() == 0;
         boolean write = "egress.approval.decide".equals(method) && params != null
-                && NativeApprovalPolicy.isOneTimePayload(params);
+                && NativeApprovalPolicy.isAllowedDecisionPayload(params, extendedPolicy.getAsBoolean());
         String token = liveToken.get();
         if (closed || active != null || token == null || !target.equals(expectedTarget) || !(read || write)) {
             throw new IllegalStateException("Invalid approval request");

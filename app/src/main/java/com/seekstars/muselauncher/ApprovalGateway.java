@@ -7,6 +7,7 @@ import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
@@ -25,6 +26,11 @@ final class ApprovalGateway implements NativeApprovalClient.Provider {
     private final Consumer<Runnable> post;
     private final Map<Long, Ticket> grants = new HashMap<>();
     private Device pending;
+    private BooleanSupplier extendedPolicy = () -> false;
+
+    void setExtendedPolicy(BooleanSupplier extendedPolicy) {
+        this.extendedPolicy = extendedPolicy != null ? extendedPolicy : () -> false;
+    }
 
     ApprovalGateway(String baseUrl, String clientId, OkHttpClient client, LongSupplier elapsedMillis,
                     Consumer<Runnable> post) {
@@ -224,7 +230,7 @@ final class ApprovalGateway implements NativeApprovalClient.Provider {
             if (!authorizedForSharedQueue()) return null;
             if (channel != null) channel.close();
             channel = new ApprovalRpcChannel(http, target, () -> authorizedForSharedQueue() ? bearer : null,
-                    () -> ApprovalGateway.this.revoke(this), post);
+                    () -> ApprovalGateway.this.revoke(this), post, extendedPolicy);
             return channel;
         }
 

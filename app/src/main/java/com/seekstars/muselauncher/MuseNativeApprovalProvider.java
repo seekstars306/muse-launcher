@@ -8,6 +8,7 @@ import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.function.LongFunction;
+import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 
 /**
@@ -110,6 +111,10 @@ final class MuseNativeApprovalProvider implements NativeApprovalClient.Provider 
         CachedCookie entry = new CachedCookie(clean, hash, now);
         cookieCache.put(accountId, entry);
         return entry;
+    }
+
+    void setPeerApprovalsPredicate(LongPredicate predicate) {
+        if (gateway != null) gateway.setPeerApprovalsPredicate(predicate);
     }
 
     void invalidateCookieCache(long accountId) {

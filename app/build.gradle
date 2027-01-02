@@ -23,8 +23,8 @@ android {
         applicationId "com.seekstars.muselauncher"
         minSdk 29
         targetSdk 34
-        versionCode 16
-        versionName "1.8.1"
+        versionCode 17
+        versionName "1.8.2"
         buildConfigField 'String', 'APPROVAL_BASE_URL', groovy.json.JsonOutput.toJson(approvalBase)
         buildConfigField 'String', 'APPROVAL_CLIENT_ID', groovy.json.JsonOutput.toJson(approvalClient)
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"

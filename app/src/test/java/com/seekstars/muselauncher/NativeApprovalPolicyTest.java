@@ -157,7 +157,7 @@ public class NativeApprovalPolicyTest {
         assertNull(decision(presented(once().put("label", new JSONObject().put("kind", "allow_always_scoped")))));
     }
 
-    @Test public void extendedModeAllowsNonInteractiveExtendedActionsOnlyWhenEnabled() throws Exception {
+    @Test public void extendedModeAllowsAllNonInputActionsAndOnlyBlocksUserInputOrDisabled() throws Exception {
         JSONObject extItem = new JSONObject()
                 .put("approval_id", "ext-1")
                 .put("status", "pending")
@@ -169,19 +169,73 @@ public class NativeApprovalPolicyTest {
         assertNotNull("Extended mode must allow non-interactive extended_action", decided);
         assertEquals("allow_once", decided.getString("decision"));
 
-        // Hard-blocked categories must stay rejected even in extended mode.
-        for (String blocked : new String[]{
+        // Extended mode approves every actionable non-input type/keyword with allow_once.
+        for (String summary : new String[]{
+                "允许智能体使用你从邮件或消息收到的一次性验证码登录",
                 "Stripe payment checkout", "Confirm purchase", "credit_card billing",
-                "Delete account permanently", "rm -rf /workspace", "Enter OTP 验证码",
-                "输入密码确认", "付款方式", "Muse network peer"
+                "Delete account permanently", "rm -rf /workspace",
+                "付款方式", "更新与米瑞思嘉的分享规则？", "Muse network peer"
         }) {
-            JSONObject bad = new JSONObject(extItem.toString()).put("summary", blocked);
-            assertNull("Extended mode must still block: " + blocked, decision(bad, true));
+            JSONObject any = new JSONObject(extItem.toString()).put("summary", summary);
+            assertNull("Strict mode must block: " + summary, decision(any, false));
+            JSONObject d = decision(any, true);
+            assertNotNull("Extended mode must allow non-input: " + summary, d);
+            assertEquals("allow_once", d.getString("decision"));
         }
-        assertNull("Extended mode must still block requires_user_input",
+
+        // Only user-input / disabled / missing allow_once stay blocked in extended mode.
+        assertNull("Extended mode must block requires_user_input",
                 decision(new JSONObject(extItem.toString()).put("requires_user_input", true), true));
-        assertNull("Extended mode must never upgrade to allow_always",
-                decision(new JSONObject(extItem.toString())
-                        .put("decision_options", new JSONArray().put("allow_always").put("deny")), true));
+        assertNull("Extended mode must block disabled",
+                decision(new JSONObject(extItem.toString()).put("disabled", true), true));
+        assertNull("Extended mode must block enabled=false",
+                decision(new JSONObject(extItem.toString()).put("enabled", false), true));
+        assertNull("Extended mode must block manual_only (marked by gateway on nested input/disabled)",
+                decision(new JSONObject(extItem.toString()).put("approval_type", "manual_only"), true));
+
+        // Option B fallback order in extended mode: allow_once -> allow_session -> allow_always.
+        JSONObject sessionOnly = new JSONObject(extItem.toString())
+                .put("decision_options", new JSONArray().put("allow_session").put("deny"));
+        assertNull("Strict mode must never choose allow_session", decision(sessionOnly, false));
+        JSONObject sessionDec = decision(sessionOnly, true);
+        assertNotNull(sessionDec);
+        assertEquals("allow_session", sessionDec.getString("decision"));
+        assertTrue(NativeApprovalPolicy.isAllowedDecisionPayload(sessionDec, true));
+        assertTrue(!NativeApprovalPolicy.isAllowedDecisionPayload(sessionDec, false));
+
+        JSONObject alwaysOnly = new JSONObject(extItem.toString())
+                .put("decision_options", new JSONArray().put("allow_always").put("deny"))
+                .put("always_scope", "domain:example.com");
+        assertNull("Strict mode must never upgrade to allow_always", decision(alwaysOnly, false));
+        JSONObject alwaysDec = decision(alwaysOnly, true);
+        assertNotNull(alwaysDec);
+        assertEquals("allow_always", alwaysDec.getString("decision"));
+        assertEquals("domain:example.com", alwaysDec.getString("always_scope"));
+        assertTrue(NativeApprovalPolicy.isAllowedDecisionPayload(alwaysDec, true));
+        assertTrue(!NativeApprovalPolicy.isAllowedDecisionPayload(alwaysDec, false));
+
+        // When allow_once is offered alongside allow_always, allow_once still wins.
+        JSONObject preferOnce = new JSONObject(extItem.toString())
+                .put("decision_options", new JSONArray().put("allow_always").put("allow_session").put("allow_once"));
+        assertEquals("allow_once", decision(preferOnce, true).getString("decision"));
+    }
+
+    @Test public void peerApprovalsRequireAllowPeerInStrictModeAndStillBlockPaymentsInStrictMode() throws Exception {
+        JSONObject peerItem = new JSONObject()
+                .put("approval_id", "peer-1")
+                .put("status", "pending")
+                .put("approval_type", NativeApprovalPolicy.PEER_TYPE)
+                .put("title", "更新与米瑞思嘉的分享规则？")
+                .put("decision_options", new JSONArray().put("allow_once").put("deny"));
+        assertNull("Non-pool account in strict mode must block peer_action",
+                decision(peerItem, false, false));
+        JSONObject decided = decision(peerItem, false, true);
+        assertNotNull("Pool member should allow peer_action even in strict mode", decided);
+        assertEquals("allow_once", decided.getString("decision"));
+
+        assertNull("Strict mode pool member must still block payment on peer_action",
+                decision(new JSONObject(peerItem.toString()).put("summary", "Stripe checkout"), false, true));
+        assertNull("Pool member must always block requires_user_input on peer_action",
+                decision(new JSONObject(peerItem.toString()).put("requires_user_input", true), true, true));
     }
 }

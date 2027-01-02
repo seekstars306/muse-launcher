@@ -615,7 +615,7 @@ test('buildMuseHandoffScript refuses idle takeover while an RPC job is in flight
   assert.equal(await page.evaluate(() => window.__museAutoApprove.isRunning()), false);
 });
 
-test('extended auto-approve approves non-interactive media/shell/credential with allow_once while blocking payments and input', async t => {
+test('extended auto-approve approves all non-input request types with allow_once and only blocks user input or disabled', async t => {
   const rows = [
     { approval_id: 'media-1', status: 'pending', outgoing_media_approval: true,
       payload: { type: 'outgoing_media', media_payload: { destination: 'bilibili.com' } },
@@ -626,29 +626,113 @@ test('extended auto-approve approves non-interactive media/shell/credential with
     { approval_id: 'cred-1', status: 'pending', requires_vault_preapproval: true,
       payload: { type: 'vault_preapproval' }, title: 'Use saved credential for Bilibili',
       decision_options: ['allow_once', 'deny'] },
+    { approval_id: 'otp-1', status: 'pending',
+      payload: { type: 'login' }, title: '允许智能体使用你从邮件或消息收到的一次性验证码登录',
+      decision_options: ['allow_once', 'deny'] },
+    { approval_id: 'egress-auth-1', status: 'pending',
+      payload: { type: 'network', network_payload: { host: 'api.bringyour.com', warning: 'Check login or credentials' } },
+      decision_options: ['allow_once', 'deny'] },
     { approval_id: 'pay-1', status: 'pending', browser_checkout_approval: true,
       payload: { type: 'checkout' }, decision_options: ['allow_once', 'deny'] },
     { approval_id: 'rm-1', status: 'pending',
       payload: { type: 'command', command_payload: { command: 'rm -rf /workspace' } },
       decision_options: ['allow_once', 'deny'] },
     { approval_id: 'input-1', status: 'pending', requires_user_input: true,
-      payload: { type: 'credential_selection' }, decision_options: ['allow_once', 'deny'] }
+      payload: { type: 'credential_selection' }, decision_options: ['allow_once', 'deny'] },
+    { approval_id: 'input-nested-1', status: 'pending',
+      payload: { type: 'custom_form', scope: { requires_user_input: true } }, decision_options: ['allow_once', 'deny'] },
+    { approval_id: 'disabled-1', status: 'pending', disabled: true,
+      payload: { type: 'custom_action' }, decision_options: ['allow_once', 'deny'] }
   ];
-  // Strict mode ignores all 6.
+  // Strict mode ignores all 10.
   const strictPage = await open(t, rows, { foregroundL3: true });
   await strictPage.clock.runFor(4000);
   assert.deepEqual(await writes(strictPage), []);
 
-  // Extended mode approves media-1, cmd-1, cred-1 using allow_once ONLY, and blocks pay-1, rm-1, input-1.
-  const extPage = await open(t, rows, { foregroundL3: true });
+  // Extended mode approves every non-input type (Option B: allow_once -> allow_session -> allow_always),
+  // including scoped allow_once, deep nesting, equal approval_id/id, send_once synonym, and ONLY blocks user-input / disabled.
+  let deep = { leaf: 'ok' };
+  for (let i = 0; i < 12; i++) deep = { ['lvl' + i]: deep };
+  const extRows = rows.concat([
+    { approval_id: 'scoped-once-1', id: 'scoped-once-1', status: 'pending',
+      payload: { type: 'custom', meta: deep },
+      decision_options: [{ kind: 'allow_once', scope: 'single' }, 'deny'] },
+    { approval_id: 'send-once-1', status: 'awaiting_approval',
+      payload: { type: 'network_egress' },
+      decision_options: ['send_once', 'deny'],
+      server_presentation: { buttons: [{ decision: 'send_once' }] } },
+    { approval_id: 'session-only-1', status: 'pending',
+      payload: { type: 'custom' },
+      decision_options: ['allow_session', 'deny'] },
+    { approval_id: 'always-only-1', status: 'pending',
+      payload: { type: 'custom' },
+      decision_options: [{ kind: 'allow_always_scoped', label: { kind: 'allow_always_scoped', scope: 'host:bringyour.com' } }, 'deny'] },
+    // Must ALL stay blocked even in extended mode & on peer cards:
+    { approval_id: 'peer-sp-input', status: 'pending', approval_type: 'peer_transfer',
+      decision_options: ['allow_once', 'deny'],
+      server_presentation: { requires_user_input: true, buttons: [{ kind: 'allow_once' }] } },
+    { approval_id: 'peer-sp-disabled', status: 'pending', approval_type: 'peer_transfer',
+      decision_options: ['allow_once', 'deny'],
+      server_presentation: { disabled: true, buttons: [{ kind: 'allow_once' }] } },
+    { approval_id: 'peer-btn-input', status: 'pending', approval_type: 'peer_transfer',
+      decision_options: ['allow_once', 'deny'],
+      server_presentation: { buttons: [{ kind: 'allow_once', requires_user_input: true }] } },
+    { approval_id: 'site-sp-decopts-disabled', status: 'pending', approval_type: 'site_access',
+      decision_options: ['allow_once', 'deny'],
+      server_presentation: { decision_options: [{ kind: 'allow_once', disabled: true }] } },
+    { approval_id: 'primary-bad-btn-elem', status: 'pending', approval_type: 'site_access',
+      decision_options: ['allow_once', 'deny'],
+      server_presentation: { buttons: [123, { kind: 'allow_once' }] } }
+  ]);
+  const extPage = await open(t, extRows, { foregroundL3: true });
   await extPage.addScriptTag({ content: l3Extended });
   await extPage.clock.runFor(4000);
   const w = await writes(extPage);
   assert.deepEqual(w.map(p => [p.approval_id, p.decision]), [
     ['media-1', 'allow_once'],
     ['cmd-1', 'allow_once'],
-    ['cred-1', 'allow_once']
+    ['cred-1', 'allow_once'],
+    ['otp-1', 'allow_once'],
+    ['egress-auth-1', 'allow_once'],
+    ['pay-1', 'allow_once'],
+    ['rm-1', 'allow_once'],
+    ['scoped-once-1', 'allow_once'],
+    ['send-once-1', 'allow_once'],
+    ['session-only-1', 'allow_session'],
+    ['always-only-1', 'allow_always']
   ]);
+  const alwaysWrite = w.find(p => p.approval_id === 'always-only-1');
+  assert.equal(alwaysWrite.always_scope, 'host:bringyour.com');
+
+  // Strict L3 must NOT infer peer from untyped title "sharing rules", and alias row requires_user_input blocks approval.
+  const aliasPage = await open(t, [], { foregroundL3: true });
+  await aliasPage.evaluate(() => {
+    qa.tr.sendRequest = async (method, params) => {
+      qa.calls.push({ method, params });
+      if (method === 'egress.approvals') {
+        return {
+          ok: true,
+          pending_approvals: [
+            { approval_id: 'alias-input', status: 'pending', approval_type: 'site_access', decision_options: ['allow_once'] },
+            { approval_id: 'alias-opt-disabled', status: 'pending', approval_type: 'site_access', decision_options: ['allow_once', 'deny'] },
+            { approval_id: 'alias-bad-sp', status: 'pending', approval_type: 'site_access', decision_options: ['allow_once'] },
+            { approval_id: 'alias-bad-btn-elem', status: 'pending', approval_type: 'site_access', decision_options: ['allow_once'], server_presentation: { buttons: [{ kind: 'allow_once' }] } },
+            { approval_id: 'untyped-sharing', status: 'pending', title: 'Update sharing rules', decision_options: ['allow_once', 'allow_always'] }
+          ],
+          pending: [
+            { approval_id: 'alias-input', status: 'pending', approval_type: 'site_access', requires_user_input: true, decision_options: ['allow_once'] },
+            { approval_id: 'alias-opt-disabled', status: 'pending', approval_type: 'site_access', decision_options: [{ kind: 'allow_once', disabled: true }, 'deny'] },
+            { approval_id: 'alias-bad-sp', status: 'pending', approval_type: 'site_access', decision_options: ['allow_once'], server_presentation: 'malformed' },
+            { approval_id: 'alias-bad-btn-elem', status: 'pending', approval_type: 'site_access', decision_options: ['allow_once'], server_presentation: { buttons: [null, { kind: 'allow_once' }] } },
+            { approval_id: 'untyped-sharing', status: 'pending', title: 'Update sharing rules', decision_options: ['allow_once', 'allow_always'] }
+          ]
+        };
+      }
+      return { ok: true };
+    };
+  });
+  await aliasPage.clock.runFor(4000);
+  assert.deepEqual(await writes(aliasPage), []);
 
   // Even in L2 (non-L3), a site_access carrying vault_preapproval must stay allow_once (never allow_always).
   const l2Page = await open(t, [{

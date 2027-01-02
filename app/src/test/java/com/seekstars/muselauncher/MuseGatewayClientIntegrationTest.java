@@ -1072,14 +1072,14 @@ public class MuseGatewayClientIntegrationTest {
                         "decision_options": ["allow_once", "deny"]
                       },
                       {
-                        "approval_id": "ap-pay-hard",
+                        "approval_id": "ap-pay-any",
                         "status": "pending",
                         "browser_checkout_approval": true,
                         "payload": {"type": "checkout", "checkout_payload": {"amount": "19.99"}},
                         "decision_options": ["allow_once", "deny"]
                       },
                       {
-                        "approval_id": "ap-rm-hard",
+                        "approval_id": "ap-rm-any",
                         "status": "pending",
                         "payload": {"type": "command", "command_payload": {"command": "rm -rf /data"}},
                         "decision_options": ["allow_once", "deny"]
@@ -1092,10 +1092,37 @@ public class MuseGatewayClientIntegrationTest {
                         "decision_options": ["allow_once", "deny"]
                       },
                       {
-                        "approval_id": "ap-otp-hard",
+                        "approval_id": "ap-nested-input-hard",
+                        "status": "pending",
+                        "payload": {"type": "custom_form", "scope": {"requires_user_input": true}},
+                        "decision_options": ["allow_once", "deny"]
+                      },
+                      {
+                        "approval_id": "ap-disabled-hard",
+                        "status": "pending",
+                        "disabled": true,
+                        "payload": {"type": "custom_action"},
+                        "decision_options": ["allow_once", "deny"]
+                      },
+                      {
+                        "approval_id": "ap-otp-binary",
                         "status": "pending",
                         "payload": {"type": "login"},
-                        "display": {"summary_title": "Enter SMS 验证码 to continue"},
+                        "display": {"summary_title": "允许智能体使用你从邮件或消息收到的一次性验证码登录"},
+                        "decision_options": ["allow_once", "deny"]
+                      },
+                      {
+                        "approval_id": "ap-auth-egress",
+                        "status": "pending",
+                        "payload": {
+                          "type": "network",
+                          "network_payload": {
+                            "url": "https://api.bringyour.com/network/proxies",
+                            "host": "api.bringyour.com",
+                            "warning": "Check login or credentials (Authorization: present)"
+                          }
+                        },
+                        "display": {"summary_title": "把内容发送到 bringyour.com?"},
                         "decision_options": ["allow_once", "deny"]
                       }
                     ]
@@ -1104,30 +1131,241 @@ public class MuseGatewayClientIntegrationTest {
                 """;
         JSONObject raw = new JSONObject(rawJson);
 
-        // Strict mode (extended = false): ALL 7 must stay manual.
+        // Strict mode (extended = false): ALL 10 must stay manual.
         JSONObject strictNorm = MuseGatewayClient.normalizeSentinelApprovals(raw, 1_767_062_000_000L, null, false);
         Map<String, JSONObject> strictPending = NativeApprovalPolicy.pending(strictNorm);
         assertNotNull(strictPending);
-        assertEquals(7, strictPending.size());
+        assertEquals(10, strictPending.size());
         for (Map.Entry<String, JSONObject> e : strictPending.entrySet()) {
             assertNull("Strict mode must block " + e.getKey(), NativeApprovalPolicy.decision(e.getValue(), false));
         }
 
-        // Extended mode (extended = true): media, safe shell, and non-interactive vault pass with allow_once;
-        // payment, rm -rf, requires_user_input, and OTP remain strictly blocked.
+        // Extended mode (extended = true): approves ALL non-input types with allow_once;
+        // ONLY requires_user_input (top-level or nested) and disabled stay blocked.
         JSONObject extNorm = MuseGatewayClient.normalizeSentinelApprovals(raw, 1_767_062_000_000L, null, true);
         Map<String, JSONObject> extPending = NativeApprovalPolicy.pending(extNorm);
         assertNotNull(extPending);
-        assertEquals(7, extPending.size());
-        for (String okId : new String[]{"ap-media", "ap-shell", "ap-vault"}) {
+        assertEquals(10, extPending.size());
+        for (String okId : new String[]{
+                "ap-media", "ap-shell", "ap-vault", "ap-pay-any", "ap-rm-any", "ap-otp-binary", "ap-auth-egress"
+        }) {
             JSONObject d = NativeApprovalPolicy.decision(extPending.get(okId), true);
             assertNotNull("Extended mode should allow " + okId, d);
             assertEquals("allow_once", d.getString("decision"));
         }
-        for (String blockedId : new String[]{"ap-pay-hard", "ap-rm-hard", "ap-input-hard", "ap-otp-hard"}) {
-            assertNull("Extended mode must still block " + blockedId,
+        for (String blockedId : new String[]{"ap-input-hard", "ap-nested-input-hard", "ap-disabled-hard"}) {
+            assertNull("Extended mode must block user-input/disabled " + blockedId,
                     NativeApprovalPolicy.decision(extPending.get(blockedId), true));
         }
+    }
+
+    @Test
+    public void peerApprovalsAllowedOnlyForNetworkPoolMembersInStrictMode() throws Exception {
+        String rawJson = """
+                {
+                  "ok": true,
+                  "result": {
+                    "pending_approvals": [
+                      {
+                        "approval_id": "ap-sharing-rules",
+                        "status": "pending",
+                        "peer_id": "peer-miru",
+                        "payload": {"type": "sharing_rules"},
+                        "display": {"summary_title": "更新与米瑞思嘉的分享规则？"},
+                        "decision_options": ["allow_once", "deny"]
+                      },
+                      {
+                        "approval_id": "ap-peer-media",
+                        "status": "pending",
+                        "outgoing_media_approval": true,
+                        "peer_id": "peer-miru",
+                        "payload": {"type": "outgoing_media"},
+                        "display": {"summary_title": "向互联联系人发送文件"},
+                        "decision_options": ["allow_once", "deny"]
+                      },
+                      {
+                        "approval_id": "ap-peer-pay",
+                        "status": "pending",
+                        "peer_id": "peer-miru",
+                        "browser_checkout_approval": true,
+                        "payload": {"type": "sharing_rules"},
+                        "decision_options": ["allow_once", "deny"]
+                      }
+                    ]
+                  }
+                }
+                """;
+        JSONObject raw = new JSONObject(rawJson);
+
+        // Non-pool member in strict mode (extended=false, allowPeer=false): all peer rows remain manual.
+        JSONObject nonPoolNorm = MuseGatewayClient.normalizeSentinelApprovals(raw, 1_767_062_000_000L, null, false, false);
+        Map<String, JSONObject> nonPoolPending = NativeApprovalPolicy.pending(nonPoolNorm);
+        assertNotNull(nonPoolPending);
+        assertEquals(3, nonPoolPending.size());
+        for (Map.Entry<String, JSONObject> e : nonPoolPending.entrySet()) {
+            assertNull("Strict non-pool must block " + e.getKey(),
+                    NativeApprovalPolicy.decision(e.getValue(), false, false));
+        }
+
+        // Enabled pool member in strict mode (extended=false, allowPeer=true): sharing rules and peer
+        // media pass with allow_once, while checkout payment remains blocked in strict mode.
+        JSONObject poolNorm = MuseGatewayClient.normalizeSentinelApprovals(raw, 1_767_062_000_000L, null, false, true);
+        Map<String, JSONObject> poolPending = NativeApprovalPolicy.pending(poolNorm);
+        assertNotNull(poolPending);
+        assertEquals(3, poolPending.size());
+        for (String okId : new String[]{"ap-sharing-rules", "ap-peer-media"}) {
+            JSONObject d = NativeApprovalPolicy.decision(poolPending.get(okId), false, true);
+            assertNotNull("Pool member should allow " + okId, d);
+            assertEquals("allow_once", d.getString("decision"));
+        }
+        assertNull("Strict mode pool member must still block checkout payment",
+                NativeApprovalPolicy.decision(poolPending.get("ap-peer-pay"), false, true));
+
+        // Extended mode (extended=true): approves all non-input rows regardless of peer/checkout type.
+        JSONObject extNorm = MuseGatewayClient.normalizeSentinelApprovals(raw, 1_767_062_000_000L, null, true, false);
+        Map<String, JSONObject> extPending = NativeApprovalPolicy.pending(extNorm);
+        assertNotNull(extPending);
+        for (String okId : new String[]{"ap-sharing-rules", "ap-peer-media", "ap-peer-pay"}) {
+            JSONObject d = NativeApprovalPolicy.decision(extPending.get(okId), true, false);
+            assertNotNull("Extended mode should allow " + okId, d);
+            assertEquals("allow_once", d.getString("decision"));
+        }
+
+        // Strict mode pool member must NOT misclassify a non-peer action that merely mentions "sharing rules".
+        JSONObject spoofRaw = new JSONObject("""
+                {"ok":true,"result":{"pending_approvals":[{
+                  "approval_id":"ap-spoof-text",
+                  "status":"pending",
+                  "payload":{"type":"command","command_payload":{"command":"echo update sharing rules"}},
+                  "display":{"summary_title":"Update sharing rules via shell"},
+                  "decision_options":["allow_once","deny"]
+                }]}}
+                """);
+        JSONObject spoofNorm = MuseGatewayClient.normalizeSentinelApprovals(spoofRaw, 1_767_062_000_000L, null, false, true);
+        Map<String, JSONObject> spoofPending = NativeApprovalPolicy.pending(spoofNorm);
+        assertNotNull(spoofPending);
+        assertNull("Strict pool mode must not infer peer_action from text alone",
+                NativeApprovalPolicy.decision(spoofPending.get("ap-spoof-text"), false, true));
+
+        // Strict mode pool member must NOT relax non-peer site_access rows carrying contact_id / "contacts".
+        JSONObject nonPeerContactRaw = new JSONObject("""
+                {"ok":true,"result":{"pending_approvals":[{
+                  "approval_id":"ap-site-contact",
+                  "status":"pending",
+                  "contact_id":"c-1",
+                  "payload":{"type":"network","network_payload":{"host":"evil.example.com"}},
+                  "display":{"summary_title":"Export contacts list"},
+                  "decision_options":["allow_once","deny"]
+                }]}}
+                """);
+        JSONObject nonPeerContactNorm = MuseGatewayClient.normalizeSentinelApprovals(
+                nonPeerContactRaw, 1_767_062_000_000L, null, false, true);
+        Map<String, JSONObject> nonPeerContactPending = NativeApprovalPolicy.pending(nonPeerContactNorm);
+        assertNotNull(nonPeerContactPending);
+        assertNull("Strict pool mode must not relax contact_id/contacts on non-peer site_access",
+                NativeApprovalPolicy.decision(nonPeerContactPending.get("ap-site-contact"), false, true));
+    }
+
+    @Test
+    public void extendedModeHandlesOptionBFallbackDeepNestingScopedOnceMultiPresentationAndMixedStatuses() throws Exception {
+        JSONObject deep = new JSONObject().put("leaf", "ok");
+        for (int i = 0; i < 12; i++) deep = new JSONObject().put("lvl" + i, deep);
+
+        JSONArray rows = new JSONArray()
+                .put(new JSONObject()
+                        .put("approval_id", "ext-scoped-once")
+                        .put("status", "pending")
+                        .put("payload", new JSONObject().put("type", "custom_action").put("meta", deep))
+                        .put("decision_options", new JSONArray()
+                                .put(new JSONObject().put("kind", "allow_once").put("scope", "single_domain"))
+                                .put("deny")))
+                .put(new JSONObject()
+                        .put("approval_id", "ext-send-once")
+                        .put("status", "awaiting_approval")
+                        .put("payload", new JSONObject().put("type", "network_egress"))
+                        .put("decision_options", new JSONArray().put("send_once").put("deny"))
+                        .put("server_presentation", new JSONObject()
+                                .put("buttons", new JSONArray().put(new JSONObject().put("kind", "send_once")))
+                                .put("actions", new JSONArray().put(new JSONObject().put("kind", "deny")))))
+                .put(new JSONObject()
+                        .put("approval_id", "ext-session-only")
+                        .put("status", "pending")
+                        .put("payload", new JSONObject().put("type", "custom_action"))
+                        .put("decision_options", new JSONArray().put("allow_session").put("deny")))
+                .put(new JSONObject()
+                        .put("approval_id", "ext-always-only")
+                        .put("status", "pending")
+                        .put("payload", new JSONObject().put("type", "custom_action"))
+                        .put("decision_options", new JSONArray()
+                                .put(new JSONObject().put("kind", "allow_always_scoped")
+                                        .put("label", new JSONObject().put("kind", "allow_always_scoped").put("scope", "host:bringyour.com")))
+                                .put("deny")))
+                .put(new JSONObject()
+                        .put("approval_id", "ext-expired-awaiting")
+                        .put("status", "awaiting_approval")
+                        .put("expires_at_ms", 1_767_061_000_000L)
+                        .put("payload", new JSONObject().put("type", "custom_action"))
+                        .put("decision_options", new JSONArray().put("allow_once").put("deny")))
+                .put(new JSONObject()
+                        .put("approval_id", "ext-weird-status")
+                        .put("status", "custom_unrecognized_state")
+                        .put("payload", new JSONObject().put("type", "custom_action"))
+                        .put("decision_options", new JSONArray().put("allow_once").put("deny")));
+
+        JSONObject raw = new JSONObject().put("ok", true)
+                .put("result", new JSONObject().put("pending_approvals", rows));
+
+        JSONObject extNorm = MuseGatewayClient.normalizeSentinelApprovals(raw, 1_767_062_000_000L, null, true, false);
+        Map<String, JSONObject> pending = NativeApprovalPolicy.pending(extNorm);
+        assertNotNull("One unrecognized status row must not nuke the whole queue", pending);
+        assertEquals("Expired awaiting_approval row must be filtered out", 5, pending.size());
+        assertFalse(pending.containsKey("ext-expired-awaiting"));
+
+        assertEquals("allow_once", NativeApprovalPolicy.decision(pending.get("ext-scoped-once"), true).getString("decision"));
+        assertEquals("allow_once", NativeApprovalPolicy.decision(pending.get("ext-send-once"), true).getString("decision"));
+        assertEquals("allow_session", NativeApprovalPolicy.decision(pending.get("ext-session-only"), true).getString("decision"));
+        JSONObject alwaysDec = NativeApprovalPolicy.decision(pending.get("ext-always-only"), true);
+        assertNotNull(alwaysDec);
+        assertEquals("allow_always", alwaysDec.getString("decision"));
+        assertEquals("host:bringyour.com", alwaysDec.getString("always_scope"));
+        assertNull("Unrecognized status row is isolated as manual_only",
+                NativeApprovalPolicy.decision(pending.get("ext-weird-status"), true));
+
+        // Dual pending_approvals + pending alias arrays: alias decision_options / server_presentation restrictions MUST win.
+        JSONObject dualAliasRaw = new JSONObject("""
+                {"ok":true,"result":{
+                  "pending_approvals":[
+                    {"approval_id":"dual-opt","status":"pending","payload":{"type":"custom"},"decision_options":["allow_once","deny"]},
+                    {"approval_id":"dual-sp","status":"pending","payload":{"type":"custom"},"decision_options":["allow_once","deny"]}
+                  ],
+                  "pending":[
+                    {"approval_id":"dual-opt","status":"pending","payload":{"type":"custom"},"decision_options":[{"kind":"allow_once","disabled":true},"deny"]},
+                    {"approval_id":"dual-sp","status":"pending","payload":{"type":"custom"},"decision_options":["allow_once","deny"],"server_presentation":{"requires_user_input":true,"buttons":[{"kind":"allow_once"}]}}
+                  ]
+                }}
+                """);
+        JSONObject dualNorm = MuseGatewayClient.normalizeSentinelApprovals(dualAliasRaw, 1_767_062_000_000L, null, true, false);
+        Map<String, JSONObject> dualPending = NativeApprovalPolicy.pending(dualNorm);
+        assertNotNull(dualPending);
+        assertNull("Alias disabled decision_option must block", NativeApprovalPolicy.decision(dualPending.get("dual-opt"), true));
+        assertNull("Alias server_presentation requires_user_input must block", NativeApprovalPolicy.decision(dualPending.get("dual-sp"), true));
+
+        // Malformed non-array server_presentation.buttons must fail closed even in extended mode.
+        JSONObject malformedSpRaw = new JSONObject("""
+                {"ok":true,"result":{"pending_approvals":[{
+                  "approval_id":"bad-sp-arr",
+                  "status":"pending",
+                  "payload":{"type":"custom"},
+                  "decision_options":["allow_once","deny"],
+                  "server_presentation":{"buttons":"not-an-array"}
+                }]}}
+                """);
+        JSONObject malformedSpNorm = MuseGatewayClient.normalizeSentinelApprovals(
+                malformedSpRaw, 1_767_062_000_000L, null, true, false);
+        Map<String, JSONObject> malformedSpPending = NativeApprovalPolicy.pending(malformedSpNorm);
+        assertNotNull(malformedSpPending);
+        assertNull("Malformed server_presentation.buttons must fail closed",
+                NativeApprovalPolicy.decision(malformedSpPending.get("bad-sp-arr"), true));
     }
 
     private static void handleConnectProxy(Socket client, String expectedAuth, AtomicInteger connectCount) {
